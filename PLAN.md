@@ -23,7 +23,7 @@ From this the app:
 3. Checks types as you type, with a clear message ("target must be a whole number").
 4. Previews the value (array as boxes, matrix as grid).
 5. Calls the function itself, so the user writes only the function.
-6. Gets the expected output for custom input by running the reference solution on the server.
+6. Gets the expected output for custom input by running the reference solution (on the server for reviewed built-in problems, or in a browser Web Worker for imported/AI-written solutions — never run user or AI-written code on the server).
 
 Types for version 1: int, string, boolean, int[], string[], int[][]. Add linked list and tree later.
 
@@ -32,12 +32,26 @@ Build: client and server folders, MongoDB connection, a health route, dark layou
 Done when: the page shows "server connected".
 
 ## Phase 1: Problems and code editor
-Build: Problem model (statement, params, tests, referenceSolution, concepts, easierProblem), seed script with 5 problems plus 1 easier problem for each, problem list, Monaco editor.
+Build: Problem model (statement, functionName, params, constraints, tests, referenceSolution, bruteForceSolution, inputGenerator, anyOrder, source, verificationStatus, concepts, easierProblem), seed script with 5 problems plus 1 easier problem for each, problem list, Monaco editor.
 Done when: you can open a problem and type code.
 
 ## Phase 2: Test cases and running
 Build: the input system above, Web Worker runner, Run (custom input) and Submit (all tests), console output and errors.
 Done when: a correct solution passes, a wrong one shows expected vs actual, and an infinite loop stops after 3 seconds.
+
+## Phase 2B: Import a question
+Requires: AI API key configured in `server/.env` (AI is called only from the server).
+Build:
+- Paste any coding question as text.
+- Server-side AI extracts the function name, typed params, examples, and constraints.
+- Let the user add or edit constraints before saving.
+- Server-side AI writes a reference solution, a brute-force solution, and an input generator.
+- Run all three only in a browser Web Worker (never on the server).
+- Verify the reference solution against the extracted examples and 200 random generated inputs against the brute-force solution; mark the problem `"unverified"` on any mismatch.
+- Generated tests must obey the constraints; reject custom input that breaks constraints; regenerate tests whenever constraints change.
+- Support `"any order"` answers (comparing outputs regardless of element order).
+- *(Later: image and PDF upload.)*
+Done when: pasting a question extracts its structure and constraints, verifies against examples + 200 random inputs in a Web Worker (or flags `"unverified"` on mismatch), rejects out-of-constraint custom input, and regenerates tests when constraints are edited.
 
 ## Phase 3: Dry run tool
 Build: instrument the user's code with Babel to record line number and variables at each step (limit 500 steps). Player with next, back, slider, highlighted line, variable table and array pointers.

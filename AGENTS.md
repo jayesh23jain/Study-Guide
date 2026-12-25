@@ -16,7 +16,9 @@ A coding practice web app. See PLAN.md for the phases.
 - Ask before adding a library that PLAN.md does not mention.
 
 ## Hard rules
-- Never run user code on the server. Run it in a browser Web Worker with a 3 second timeout.
-- Never send a problem's reference solution to the browser or to the hint AI.
+- Never run user or AI-written code on the server. Run it in a browser Web Worker with a 3 second timeout.
+- Exception: built-in problem reference solutions may run on the server only after I have reviewed them.
+- Never send a built-in problem's reference solution to the browser. Reference solutions of imported questions may reach the browser (so they can run in a Web Worker).
+- Never send any reference solution to the hint AI.
 - Never commit .env.
 - UI: dark, VS Code style, coral accents.
