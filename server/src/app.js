@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import healthRoutes from './routes/healthRoutes.js';
 import problemRoutes from './routes/problemRoutes.js';
+import aiRoutes from './routes/aiRoutes.js';
 
 // Keeping Express app setup separate from app.listen() (in index.js)
 // makes routes easy to test without starting a real network port.
@@ -14,12 +15,13 @@ app.use(
   })
 );
 
-// Parse incoming JSON request bodies (used heavily in Phase 1+)
-app.use(express.json());
+// Parse incoming JSON request bodies (15mb supports base64 image/PDF uploads up to 10MB)
+app.use(express.json({ limit: '15mb' }));
 
 // Mount API routes
 app.use('/api/health', healthRoutes);
 app.use('/api/problems', problemRoutes);
+app.use('/api/ai', aiRoutes);
 
 // Catch-all 404 handler for unknown API routes
 app.use((req, res) => {
@@ -30,9 +32,15 @@ app.use((req, res) => {
 
 // Central Express error handler (must have 4 parameters so Express recognizes it)
 app.use((err, _req, res, _next) => {
+  if (err?.type === 'entity.too.large') {
+    return res.status(413).json({
+      error: 'Uploaded file is too large. Please keep images/PDFs under 10 MB.',
+    });
+  }
   console.error('[Server Error]', err);
   res.status(err.status || 500).json({
     error: err.message || 'Internal server error',
+    code: err.code || undefined,
   });
 });
 

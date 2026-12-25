@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import CodeEditor from '../components/CodeEditor.jsx';
 import TestInputPanel from '../components/TestInputPanel.jsx';
 import ResultPanel from '../components/ResultPanel.jsx';
@@ -9,11 +9,30 @@ import {
   parseFreeformArgs,
   parseParamValue,
 } from '../utils/inputParser.js';
-import { runCodeInWorker } from '../utils/runInWorker.js';
+import { validateParamConstraints } from '../utils/constraintValidator.js';
+import {
+  describeInputSize,
+  formatTruncatedInput,
+} from '../utils/testTierPlanner.js';
+import {
+  runCodeInWorker,
+  runSeedTestInWorker,
+} from '../utils/runInWorker.js';
 import { areOutputsEqual } from '../utils/compareOutputs.js';
+import {
+  runLocalTierUpgrade,
+  runStage1,
+  runStage2,
+  runStage3,
+} from '../utils/generateTestsFlow.js';
 
 function formatValue(value) {
   return JSON.stringify(value);
+}
+
+function formatDuration(ms) {
+  if (typeof ms !== 'number') return '';
+  return `${(ms / 1000).toFixed(1)}s`;
 }
 
 function formatSignature(problem) {
@@ -26,7 +45,7 @@ function formatSignature(problem) {
 }
 
 function buildInitialParamInputs(problem) {
-  const firstExample = problem.examples?.[0];
+  const firstExample = problem.examples?.[0] || problem.tests?.[0];
   const initial = {};
   for (const param of problem.params || []) {
     const sampleVal = firstExample?.input?.[param.name];
@@ -38,13 +57,21 @@ function buildInitialParamInputs(problem) {
   return initial;
 }
 
+const INITIAL_STAGES = {
+  stage1: { status: 'idle', message: '', durationMs: null, noExamples: false },
+  stage2: { status: 'idle', message: '', durationMs: null },
+  stage3: { status: 'idle', message: '', durationMs: null },
+};
+
 export default function ProblemDetailPage() {
   const { slug } = useParams();
+  const navigate = useNavigate();
 
   const [problem, setProblem] = useState(null);
   const [code, setCode] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [deleting, setDeleting] = useState(false);
 
   // Runner & input state
   const [rawInputs, setRawInputs] = useState({});
@@ -55,8 +82,233 @@ export default function ProblemDetailPage() {
   const [runResult, setRunResult] = useState(null);
   const [submitResult, setSubmitResult] = useState(null);
 
+  // Staged test creation state (Stage 1 -> Stage 2 -> Stage 3)
+  const [stages, setStages] = useState(INITIAL_STAGES);
+  const autoTriggeredKeyRef = useRef('');
+  const lastStarterRef = useRef('');
+  const activeRunIdRef = useRef(0);
+
+  const applyProblemUpdate = useCallback((updated) => {
+    setProblem(updated);
+    setRawInputs(buildInitialParamInputs(updated));
+    setCode((currentCode) => {
+      const untouched =
+        !currentCode.trim() || currentCode === lastStarterRef.current;
+      lastStarterRef.current = updated.starterCode || '';
+      return untouched ? updated.starterCode || '' : currentCode;
+    });
+  }, []);
+
+  /**
+   * Executes Stage 1 -> Stage 2 -> Stage 3 (or resumes from a specific stage on Retry).
+   * - Stage 1 (~1-5s) enables Run immediately if examples exist.
+   * - Stage 2 runs in background and enables Submit when done.
+   * - Stage 3 runs last in background without blocking Run or Submit.
+   */
+  const runStagedPipeline = useCallback(
+    async (startProblem, { fromStage = 1 } = {}) => {
+      if (!startProblem || startProblem.source !== 'user') return;
+
+      const runId = ++activeRunIdRef.current;
+      const isActive = () => activeRunIdRef.current === runId;
+
+      const updateStage = (key, patch) => {
+        if (!isActive()) return;
+        setStages((prev) => ({
+          ...prev,
+          [key]: { ...prev[key], ...patch },
+        }));
+      };
+
+      let current = startProblem;
+
+      // ---------- STAGE 1: Signature, params, constraints & statement examples ----------
+      if (fromStage <= 1) {
+        updateStage('stage1', {
+          status: 'running',
+          message: 'Extracting signature, params, constraints & examples...',
+          durationMs: null,
+          noExamples: false,
+        });
+
+        try {
+          const s1 = await runStage1(current, {
+            onProgress: (msg) => updateStage('stage1', { message: msg }),
+          });
+          if (!isActive()) return;
+
+          current = s1.problem;
+          if (!s1.skipped) {
+            applyProblemUpdate(current);
+          }
+
+          updateStage('stage1', {
+            status: 'done',
+            durationMs: s1.durationMs,
+            noExamples: !s1.hasExamples,
+            message: s1.hasExamples
+              ? `Ready (${current.examples.length} example${current.examples.length === 1 ? '' : 's'}) — Run is enabled`
+              : 'No examples found in statement — waiting for Stage 2 to generate test inputs',
+          });
+        } catch (err) {
+          updateStage('stage1', {
+            status: 'error',
+            message: err.message || 'Stage 1 failed.',
+          });
+          return;
+        }
+      }
+
+      // ---------- STAGE 2: Reference, brute force, generator & Web Worker verification ----------
+      if (fromStage <= 2) {
+        // When a user problem already has referenceSolution + functionName + params
+        // (already saved before this update, or after editing constraints), try a
+        // ZERO-AI local Web Worker tier rebuild first before spending a Gemini call.
+        const canTryLocalFirst =
+          fromStage === 2 &&
+          Boolean(current.referenceSolution) &&
+          Boolean(current.functionName) &&
+          (current.params || []).length > 0 &&
+          !current._forceAiStage2;
+
+        if (canTryLocalFirst) {
+          updateStage('stage2', {
+            status: 'running',
+            message: 'Rebuilding constraint tiers in Web Worker (0 AI calls)...',
+            durationMs: null,
+          });
+          try {
+            const localRes = await runLocalTierUpgrade(current, {
+              onProgress: (msg) => updateStage('stage2', { message: msg }),
+            });
+            if (!isActive()) return;
+
+            current = localRes.problem;
+            applyProblemUpdate(current);
+
+            updateStage('stage2', {
+              status:
+                current.verificationStatus === 'verified' ? 'done' : 'warn',
+              durationMs: localRes.durationMs,
+              message:
+                current.verificationStatus === 'verified'
+                  ? `Upgraded with 0 AI calls (${current.tests.length} small + ${current.seedTests.length} large seed tests)`
+                  : `Upgraded locally (${current.totalTests} tests, unverified) — click Retry for fresh AI generation`,
+            });
+          } catch (localErr) {
+            // Fall back to full AI Stage 2 if local upgrade could not satisfy constraints
+            updateStage('stage2', {
+              status: 'running',
+              message: `Local rebuild failed (${localErr.message}) — running AI Stage 2...`,
+              durationMs: null,
+            });
+            try {
+              const s2 = await runStage2(current, {
+                onProgress: (msg) => updateStage('stage2', { message: msg }),
+              });
+              if (!isActive()) return;
+              current = s2.problem;
+              applyProblemUpdate(current);
+              updateStage('stage2', {
+                status:
+                  current.verificationStatus === 'verified' ? 'done' : 'warn',
+                durationMs: s2.durationMs,
+                message:
+                  current.verificationStatus === 'verified'
+                    ? `Verified (${current.tests.length} small + ${current.seedTests.length} large seed tests) — Submit is enabled`
+                    : `Unverified (${current.totalTests} tests) — ${current.verificationNote || 'mismatch detected'}`,
+              });
+            } catch (err) {
+              updateStage('stage2', {
+                status: 'error',
+                message: err.message || 'Stage 2 failed.',
+              });
+              return;
+            }
+          }
+        } else {
+          updateStage('stage2', {
+            status: 'running',
+            message: 'Creating solutions & constraint-tiered tests in background...',
+            durationMs: null,
+          });
+
+          try {
+            const s2 = await runStage2(current, {
+              onProgress: (msg) => updateStage('stage2', { message: msg }),
+            });
+            if (!isActive()) return;
+
+            current = s2.problem;
+            applyProblemUpdate(current);
+
+            updateStage('stage2', {
+              status:
+                current.verificationStatus === 'verified' ? 'done' : 'warn',
+              durationMs: s2.durationMs,
+              message:
+                current.verificationStatus === 'verified'
+                  ? `Verified (${current.tests.length} small + ${current.seedTests.length} large seed tests) — Submit is enabled`
+                  : `Unverified (${current.totalTests} tests) — ${current.verificationNote || 'mismatch detected'}`,
+            });
+          } catch (err) {
+            updateStage('stage2', {
+              status: 'error',
+              message: err.message || 'Stage 2 failed.',
+            });
+            return;
+          }
+        }
+      }
+
+      // ---------- STAGE 3: Hidden easier warm-up problem (non-blocking) ----------
+      if (!current.isEasierProblem && current.easierProblemStatus !== 'verified') {
+        updateStage('stage3', {
+          status: 'running',
+          message: 'Creating hidden warm-up problem in background...',
+          durationMs: null,
+        });
+
+        try {
+          const s3 = await runStage3(current, {
+            onProgress: (msg) => updateStage('stage3', { message: msg }),
+          });
+          if (!isActive()) return;
+
+          current = s3.problem;
+          setProblem(current);
+
+          updateStage('stage3', {
+            status:
+              current.easierProblemStatus === 'verified' ? 'done' : 'warn',
+            durationMs: s3.durationMs,
+            message:
+              current.easierProblemStatus === 'verified'
+                ? 'Hidden warm-up ready (saved for Phase 7)'
+                : 'Hidden warm-up unverified (won’t be offered until verified)',
+          });
+        } catch (err) {
+          updateStage('stage3', {
+            status: 'error',
+            message: err.message || 'Stage 3 failed.',
+          });
+        }
+      } else {
+        updateStage('stage3', {
+          status: 'done',
+          durationMs: 0,
+          message: current.isEasierProblem
+            ? 'Not applicable for warm-up problems'
+            : 'Hidden warm-up already verified',
+        });
+      }
+    },
+    [applyProblemUpdate]
+  );
+
   useEffect(() => {
     let cancelled = false;
+    activeRunIdRef.current += 1;
 
     async function loadProblem() {
       setLoading(true);
@@ -65,6 +317,7 @@ export default function ProblemDetailPage() {
       setSubmitResult(null);
       setActiveMode(null);
       setBottomTab('input');
+      setStages(INITIAL_STAGES);
 
       try {
         const response = await fetch(`/api/problems/${encodeURIComponent(slug)}`);
@@ -73,10 +326,53 @@ export default function ProblemDetailPage() {
           throw new Error(data.error || `Problem not found (HTTP ${response.status})`);
         }
         if (!cancelled) {
-          setProblem(data.problem);
-          setCode(data.problem.starterCode || '');
-          setRawInputs(buildInitialParamInputs(data.problem));
+          const loaded = data.problem;
+          setProblem(loaded);
+          setCode(loaded.starterCode || '');
+          lastStarterRef.current = loaded.starterCode || '';
+          setRawInputs(buildInitialParamInputs(loaded));
           setFreeformArgsText('');
+
+          const hasRefAndSig =
+            Boolean(loaded.referenceSolution) &&
+            Boolean(loaded.functionName) &&
+            (loaded.params || []).length > 0;
+          const missingSeedTiers =
+            loaded.source === 'user' &&
+            hasRefAndSig &&
+            (loaded.seedTests || []).length === 0 &&
+            (loaded.tierWarnings || []).length === 0;
+          const canUpgradeWithoutAi =
+            loaded.source === 'user' &&
+            hasRefAndSig &&
+            (loaded.testsStale || missingSeedTiers);
+          const needsFullAi =
+            loaded.source === 'user' &&
+            !canUpgradeWithoutAi &&
+            (loaded.testsStale ||
+              loaded.totalTests === 0 ||
+              !loaded.referenceSolution);
+          const needsEasierOnly =
+            !canUpgradeWithoutAi &&
+            !needsFullAi &&
+            loaded.source === 'user' &&
+            !loaded.isEasierProblem &&
+            loaded.easierProblemStatus === 'none';
+
+          const triggerKey = `${loaded.slug}:${loaded.testsStale}:${loaded.totalTests}:${(loaded.seedTests || []).length}:${loaded.easierProblemStatus}`;
+          if (canUpgradeWithoutAi && autoTriggeredKeyRef.current !== triggerKey) {
+            autoTriggeredKeyRef.current = triggerKey;
+            runStagedPipeline(loaded, { fromStage: 2 });
+          } else if (needsFullAi && autoTriggeredKeyRef.current !== triggerKey) {
+            autoTriggeredKeyRef.current = triggerKey;
+            runStagedPipeline(loaded, { fromStage: 1 });
+          } else if (
+            needsEasierOnly &&
+            autoTriggeredKeyRef.current !== triggerKey
+          ) {
+            autoTriggeredKeyRef.current = triggerKey;
+            runStagedPipeline(loaded, { fromStage: 3 });
+          }
         }
       } catch (err) {
         if (!cancelled) {
@@ -92,18 +388,34 @@ export default function ProblemDetailPage() {
     loadProblem();
     return () => {
       cancelled = true;
+      activeRunIdRef.current += 1;
     };
-  }, [slug]);
+  }, [slug, runStagedPipeline]);
 
-  // Re-validate typed inputs on every keystroke
+  // Re-validate typed inputs AND constraints on every keystroke
   const parsedParams = useMemo(() => {
     const map = {};
     for (const param of problem?.params || []) {
-      map[param.name] = parseParamValue(
+      const parsed = parseParamValue(
         rawInputs[param.name] ?? '',
         param.type,
         param.name
       );
+      if (!parsed.ok) {
+        map[param.name] = parsed;
+        continue;
+      }
+      const constraintError = validateParamConstraints(
+        param.name,
+        parsed.value,
+        param.type,
+        problem?.constraints || []
+      );
+      if (constraintError) {
+        map[param.name] = { ok: false, error: constraintError };
+      } else {
+        map[param.name] = parsed;
+      }
     }
     return map;
   }, [problem, rawInputs]);
@@ -121,17 +433,56 @@ export default function ProblemDetailPage() {
     return !freeformParsed.ok;
   }, [problem, parsedParams, freeformParsed]);
 
+  async function handleDeleteProblem() {
+    if (!problem || problem.source !== 'user' || deleting) return;
+
+    const confirmed = window.confirm(
+      `Delete "${problem.title}"? This will also remove its generated tests and hidden warm-up problem.`
+    );
+    if (!confirmed) return;
+
+    setDeleting(true);
+    try {
+      const response = await fetch(
+        `/api/problems/${encodeURIComponent(problem.slug)}`,
+        { method: 'DELETE' }
+      );
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.error || `Delete failed (HTTP ${response.status})`);
+      }
+      navigate('/problems');
+    } catch (err) {
+      setError(err.message || 'Could not delete problem');
+      setDeleting(false);
+    }
+  }
+
   function handleChangeParam(name, nextText) {
     setRawInputs((prev) => ({ ...prev, [name]: nextText }));
   }
 
+  // Stage-aware Run / Submit gating:
+  // - Run is enabled as soon as Stage 1 finishes with examples (not blocked by Stage 2 or 3).
+  // - If Stage 1 found no examples, wait for Stage 2.
+  // - Submit is enabled as soon as Stage 2 finishes (not blocked by Stage 3).
+  const stage1Busy = stages.stage1.status === 'running';
+  const stage2Busy = stages.stage2.status === 'running';
+  const waitingForExamples =
+    stages.stage1.noExamples &&
+    (problem?.totalTests || 0) === 0 &&
+    stage2Busy;
+  const runDisabled = running || stage1Busy || waitingForExamples;
+  const submitDisabled = running || stage1Busy || stage2Busy;
+
   /**
    * Run on custom input inside a browser Web Worker (3s timeout).
-   * If a reference solution exists, also run it in a Web Worker to compute
-   * Expected output; otherwise still display the user's Actual output cleanly.
+   * - If Stage 2's referenceSolution is ready, runs it in a Web Worker for expected output.
+   * - If Stage 2 is still running in the background, checks if the input matches an
+   *   extracted example from Stage 1 to show expected output immediately!
    */
   async function handleRun() {
-    if (!problem || running) return;
+    if (!problem || runDisabled) return;
 
     if (hasInputError) {
       setBottomTab('input');
@@ -142,6 +493,12 @@ export default function ProblemDetailPage() {
     const args = hasTypedParams
       ? problem.params.map((p) => parsedParams[p.name].value)
       : freeformParsed.args;
+
+    const inputObj = hasTypedParams
+      ? Object.fromEntries(
+          problem.params.map((p) => [p.name, parsedParams[p.name].value])
+        )
+      : null;
 
     const inputDisplay = hasTypedParams
       ? problem.params
@@ -171,7 +528,7 @@ export default function ProblemDetailPage() {
       return;
     }
 
-    // Compute expected output via referenceSolution in a separate Web Worker when available
+    // 1. Prefer referenceSolution in Web Worker when Stage 2 is complete
     if (problem.referenceSolution && hasTypedParams) {
       const refExec = await runCodeInWorker({
         code: problem.referenceSolution,
@@ -212,7 +569,33 @@ export default function ProblemDetailPage() {
       return;
     }
 
-    // User problem with no expected output yet — still show actual output & logs
+    // 2. While Stage 2 is still running, match against Stage 1's stated examples
+    if (inputObj && (problem.examples || []).length > 0) {
+      const matchedExample = problem.examples.find((ex) =>
+        areOutputsEqual(ex.input, inputObj, false)
+      );
+      if (matchedExample && matchedExample.expected !== undefined) {
+        const passed = areOutputsEqual(
+          userExec.result,
+          matchedExample.expected,
+          problem.anyOrder
+        );
+        setRunResult({
+          status: 'ok',
+          actual: userExec.result,
+          expected: matchedExample.expected,
+          hasExpected: true,
+          passed,
+          logs: userExec.logs,
+          runtimeMs: userExec.runtimeMs,
+          inputDisplay,
+        });
+        setRunning(false);
+        return;
+      }
+    }
+
+    // 3. Custom input without reference solution yet -> still show Actual output
     setRunResult({
       status: 'ok',
       actual: userExec.result,
@@ -225,17 +608,18 @@ export default function ProblemDetailPage() {
   }
 
   /**
-   * Submit: run all saved tests sequentially in fresh browser Web Workers
-   * (3s timeout per test case).
+   * Submit: runs all stored small/example tests PLUS all large seedTests
+   * (regenerated deterministically from saved seeds inside fresh 3s Web Workers).
    */
   async function handleSubmit() {
-    if (!problem || running) return;
+    if (!problem || submitDisabled) return;
 
     setActiveMode('submit');
     setBottomTab('result');
 
-    const tests = problem.tests || [];
-    if (tests.length === 0) {
+    const storedTests = problem.tests || [];
+    const seedTests = problem.seedTests || [];
+    if (storedTests.length === 0 && seedTests.length === 0) {
       setSubmitResult({ noTests: true, cases: [] });
       return;
     }
@@ -243,11 +627,15 @@ export default function ProblemDetailPage() {
     setRunning(true);
     const cases = [];
 
-    for (const test of tests) {
+    // 1. Stored small/example tests
+    for (let i = 0; i < storedTests.length; i++) {
+      const test = storedTests[i];
       const args = (problem.params || []).map((p) => test.input?.[p.name]);
-      const inputDisplay = (problem.params || [])
-        .map((p) => `${p.name} = ${formatValue(test.input?.[p.name])}`)
-        .join(', ');
+      const inputDisplay = formatTruncatedInput(test.input, problem.params);
+      const sizeSummary =
+        test.sizeSummary || describeInputSize(test.input, problem.params);
+      const label =
+        test.label || (test.isExample ? `Example ${i + 1}` : `Case ${i + 1}`);
 
       const exec = await runCodeInWorker({
         code,
@@ -257,6 +645,9 @@ export default function ProblemDetailPage() {
 
       if (exec.status !== 'ok') {
         cases.push({
+          label,
+          sizeSummary,
+          isLargeSeed: false,
           status: exec.status,
           passed: false,
           error: exec.error,
@@ -273,12 +664,93 @@ export default function ProblemDetailPage() {
           problem.anyOrder
         );
         cases.push({
+          label,
+          sizeSummary,
+          isLargeSeed: false,
           status: 'ok',
           passed,
           actual: exec.result,
           expected: test.expected,
           logs: exec.logs,
           runtimeMs: exec.runtimeMs,
+          inputDisplay,
+        });
+      }
+    }
+
+    // 2. Large seed-based tests (regenerated inside Web Worker — never stored in MongoDB)
+    for (const seedTest of seedTests) {
+      // Worker 1: compute expected output from referenceSolution (never brute force)
+      const refExec = await runSeedTestInWorker({
+        code: problem.referenceSolution,
+        functionName: problem.functionName,
+        seedTest,
+        inputGenerator: problem.inputGenerator,
+        params: problem.params,
+        constraints: problem.constraints,
+      });
+
+      if (refExec.status !== 'ok') {
+        cases.push({
+          label: seedTest.label,
+          sizeSummary: refExec.sizeSummary || seedTest.sizeSummary,
+          isLargeSeed: true,
+          status: 'error',
+          passed: false,
+          errorName: 'TestGenerationError',
+          error: `Could not run reference solution for ${seedTest.label}: ${refExec.error}`,
+          logs: [],
+          runtimeMs: refExec.runtimeMs || 0,
+          inputDisplay: refExec.inputDisplay || `Seed #${seedTest.seed}`,
+        });
+        continue;
+      }
+
+      // Worker 2: run user code on the exact same seeded input with a strict 3s timeout
+      const userExec = await runSeedTestInWorker({
+        code,
+        functionName: problem.functionName,
+        seedTest,
+        inputGenerator: problem.inputGenerator,
+        params: problem.params,
+        constraints: problem.constraints,
+      });
+
+      const sizeSummary =
+        userExec.sizeSummary || refExec.sizeSummary || seedTest.sizeSummary;
+      const inputDisplay =
+        userExec.inputDisplay || refExec.inputDisplay || `Seed #${seedTest.seed}`;
+
+      if (userExec.status !== 'ok') {
+        cases.push({
+          label: seedTest.label,
+          sizeSummary,
+          isLargeSeed: true,
+          status: userExec.status,
+          passed: false,
+          error: userExec.error,
+          errorName: userExec.errorName,
+          logs: userExec.logs,
+          runtimeMs: userExec.runtimeMs,
+          expected: refExec.result,
+          inputDisplay,
+        });
+      } else {
+        const passed = areOutputsEqual(
+          userExec.result,
+          refExec.result,
+          problem.anyOrder
+        );
+        cases.push({
+          label: seedTest.label,
+          sizeSummary,
+          isLargeSeed: true,
+          status: 'ok',
+          passed,
+          actual: userExec.result,
+          expected: refExec.result,
+          logs: userExec.logs,
+          runtimeMs: userExec.runtimeMs,
           inputDisplay,
         });
       }
@@ -327,19 +799,41 @@ export default function ProblemDetailPage() {
   const fileName = problem.functionName
     ? `${problem.functionName}.js`
     : `${problem.slug}.js`;
+  const isUnverified = problem.verificationStatus === 'unverified';
+
+  const hasActivePipeline =
+    stages.stage1.status !== 'idle' ||
+    stages.stage2.status !== 'idle' ||
+    stages.stage3.status !== 'idle';
+
+  const showStaticRetryBanners =
+    problem.source === 'user' && !hasActivePipeline;
 
   let resultTabDot = null;
   if (activeMode === 'submit' && submitResult && !submitResult.noTests) {
-    resultTabDot = submitResult.allPassed ? 'ok' : 'err';
+    resultTabDot = submitResult.allPassed
+      ? 'ok'
+      : isUnverified
+        ? 'warn'
+        : 'err';
   } else if (activeMode === 'run' && runResult) {
     if (runResult.status !== 'ok') resultTabDot = 'err';
-    else if (runResult.hasExpected) resultTabDot = runResult.passed ? 'ok' : 'err';
-    else resultTabDot = 'ok';
+    else if (runResult.hasExpected) {
+      resultTabDot = runResult.passed ? 'ok' : isUnverified ? 'warn' : 'err';
+    } else resultTabDot = 'ok';
   }
+
+  const stageDotClass = (st) => {
+    if (st === 'done') return 'ok';
+    if (st === 'running') return 'warn pulse-dot';
+    if (st === 'warn') return 'warn';
+    if (st === 'error') return 'err';
+    return '';
+  };
 
   return (
     <div className="workspace-split">
-      {/* Left Pane: Problem Description */}
+      {/* Left Pane: Problem Description & Staged Test Generation Status */}
       <aside className="problem-pane">
         <div className="problem-pane-top">
           <Link to="/problems" className="back-link">
@@ -347,9 +841,22 @@ export default function ProblemDetailPage() {
           </Link>
 
           {problem.source === 'user' && (
-            <Link to={`/problems/${problem.slug}/edit`} className="btn-secondary">
-              Edit Problem
-            </Link>
+            <div className="problem-pane-actions">
+              <Link
+                to={`/problems/${problem.slug}/edit`}
+                className="btn-secondary"
+              >
+                Edit Problem
+              </Link>
+              <button
+                type="button"
+                className="btn-danger"
+                disabled={deleting}
+                onClick={handleDeleteProblem}
+              >
+                {deleting ? 'Deleting...' : 'Delete'}
+              </button>
+            </div>
           )}
         </div>
 
@@ -364,7 +871,9 @@ export default function ProblemDetailPage() {
             <span className={`badge badge-source-${problem.source}`}>
               {problem.source === 'user' ? 'My Problem' : 'Sample'}
             </span>
-            {problem.verificationStatus === 'unverified' && (
+            {problem.verificationStatus === 'verified' ? (
+              <span className="badge badge-diff-easy">verified</span>
+            ) : (
               <span className="badge badge-unverified">unverified</span>
             )}
             {problem.anyOrder && (
@@ -372,6 +881,135 @@ export default function ProblemDetailPage() {
             )}
           </div>
         </div>
+
+        {/* 3-Stage Test Creation Tracker */}
+        {problem.source === 'user' && hasActivePipeline && (
+          <div className="stage-tracker" role="status">
+            <div className="stage-tracker-header">
+              <span>Test Creation Progress</span>
+              {(stage1Busy || stage2Busy || stages.stage3.status === 'running') && (
+                <span className="muted-inline">
+                  {stage1Busy
+                    ? 'Stage 1 running...'
+                    : stage2Busy
+                      ? 'Stage 2 running in background...'
+                      : 'Stage 3 running in background...'}
+                </span>
+              )}
+            </div>
+
+            {[
+              {
+                key: 'stage1',
+                num: 1,
+                label: 'Stage 1 · Signature & Examples',
+                state: stages.stage1,
+              },
+              {
+                key: 'stage2',
+                num: 2,
+                label: 'Stage 2 · Reference & 200 Tests',
+                state: stages.stage2,
+              },
+              {
+                key: 'stage3',
+                num: 3,
+                label: 'Stage 3 · Hidden Warm-up',
+                state: stages.stage3,
+              },
+            ].map(({ key, num, label, state }) => (
+              <div key={key} className="stage-row">
+                <span className={`status-dot ${stageDotClass(state.status)}`} />
+                <div className="stage-row-body">
+                  <div className="stage-row-top">
+                    <span className="stage-row-title">{label}</span>
+                    {state.durationMs !== null && (
+                      <span className="stage-duration">
+                        {formatDuration(state.durationMs)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="stage-row-msg">
+                    {state.message || (state.status === 'idle' ? 'Waiting...' : '')}
+                  </div>
+                </div>
+                {(state.status === 'error' || state.status === 'warn') && (
+                  <button
+                    type="button"
+                    className="btn stage-retry-btn"
+                    onClick={() =>
+                      runStagedPipeline(
+                        num === 2
+                          ? { ...problem, _forceAiStage2: true }
+                          : problem,
+                        { fromStage: num }
+                      )
+                    }
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Visible warnings if any large tier was capped or could not be generated */}
+        {problem.tierWarnings?.length > 0 && (
+          <div className="unverified-warning" style={{ marginBottom: 16 }}>
+            <strong>Test size notices:</strong>
+            <ul className="tier-warning-list">
+              {problem.tierWarnings.map((warning, idx) => (
+                <li key={idx}>{warning}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {/* Static retry banners for already-saved unverified problems */}
+        {showStaticRetryBanners && isUnverified && (
+          <div className="gen-banner gen-banner-warn" role="status">
+            <div className="gen-banner-text">
+              <strong>Tests are unverified</strong>
+              <span>
+                {problem.verificationNote ||
+                  'Tests could not be verified against 200 random brute-force runs.'}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn"
+              onClick={() =>
+                runStagedPipeline(
+                  { ...problem, _forceAiStage2: true },
+                  { fromStage: 2 }
+                )
+              }
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        {showStaticRetryBanners &&
+          !isUnverified &&
+          problem.easierProblemStatus === 'unverified' && (
+            <div className="gen-banner gen-banner-warn" role="status">
+              <div className="gen-banner-text">
+                <strong>Hidden warm-up problem unverified</strong>
+                <span>
+                  It won&apos;t be offered in Phase 7 until verified.
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => runStagedPipeline(problem, { fromStage: 3 })}
+              >
+                Retry
+              </button>
+            </div>
+          )}
 
         {problem.concepts?.length > 0 && (
           <div className="concept-list" style={{ marginBottom: 18 }}>
@@ -449,7 +1087,7 @@ export default function ProblemDetailPage() {
             <button
               type="button"
               className="btn-secondary"
-              disabled={running}
+              disabled={running || stage1Busy}
               onClick={() => setCode(problem.starterCode || '')}
             >
               Reset
@@ -457,20 +1095,36 @@ export default function ProblemDetailPage() {
             <button
               type="button"
               className="btn"
-              disabled={running}
+              disabled={runDisabled}
+              title={
+                waitingForExamples
+                  ? 'No examples in statement — waiting for Stage 2'
+                  : undefined
+              }
               onClick={handleRun}
             >
-              {running && activeMode === 'run' ? 'Running...' : 'Run'}
+              {running && activeMode === 'run'
+                ? 'Running...'
+                : waitingForExamples
+                  ? 'Run (waiting...)'
+                  : 'Run'}
             </button>
             <button
               type="button"
               className="btn btn-primary"
-              disabled={running}
+              disabled={submitDisabled}
+              title={
+                stage2Busy
+                  ? 'Stage 2 is creating and verifying tests in the background'
+                  : undefined
+              }
               onClick={handleSubmit}
             >
               {running && activeMode === 'submit'
                 ? 'Submitting...'
-                : `Submit${problem.totalTests ? ` (${problem.totalTests})` : ''}`}
+                : stage2Busy
+                  ? 'Submit (creating tests...)'
+                  : `Submit${problem.totalTests ? ` (${problem.totalTests})` : ''}`}
             </button>
           </div>
         </div>
@@ -521,6 +1175,11 @@ export default function ProblemDetailPage() {
               runResult={runResult}
               submitResult={submitResult}
               activeMode={activeMode}
+              verificationStatus={
+                stage2Busy ? 'verified' : problem.verificationStatus
+              }
+              verificationNote={problem.verificationNote}
+              tierWarnings={problem.tierWarnings}
             />
           )}
         </div>

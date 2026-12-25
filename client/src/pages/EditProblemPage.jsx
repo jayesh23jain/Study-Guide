@@ -115,6 +115,7 @@ export default function EditProblemPage() {
       </div>
 
       <ProblemForm
+        mode="edit"
         initialValues={problem}
         submitLabel="Save Changes"
         submitting={submitting}

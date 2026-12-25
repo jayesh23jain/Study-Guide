@@ -39,6 +39,40 @@ const testCaseSchema = new mongoose.Schema(
     expected: { type: mongoose.Schema.Types.Mixed, required: true },
     isExample: { type: Boolean, default: false },
     explanation: { type: String, default: '' },
+    label: { type: String, default: '' },
+    sizeSummary: { type: String, default: '' },
+  },
+  { _id: false }
+);
+
+// Lightweight seed descriptors for medium, large, and max-length tests.
+// Large inputs are regenerated deterministically in a browser Web Worker from
+// these seeds on Submit — never stored as massive JSON arrays in MongoDB.
+const seedTestSchema = new mongoose.Schema(
+  {
+    label: { type: String, required: true, trim: true },
+    tier: {
+      type: String,
+      enum: [
+        'min-length',
+        'small',
+        'medium',
+        'large',
+        'max-length',
+        'all-min',
+        'all-max',
+      ],
+      required: true,
+    },
+    seed: { type: Number, required: true },
+    sizeHint: { type: Number, required: true },
+    valueMode: {
+      type: String,
+      enum: ['random', 'all-min', 'all-max'],
+      default: 'random',
+    },
+    sizeSummary: { type: String, default: '' },
+    cappedFrom: { type: Number, default: null },
   },
   { _id: false }
 );
@@ -101,6 +135,16 @@ const problemSchema = new mongoose.Schema(
       type: [testCaseSchema],
       default: [],
     },
+    seedTests: {
+      type: [seedTestSchema],
+      default: [],
+    },
+    // Visible warnings if any tier was capped at the 1,000,000 browser limit
+    // or could not be generated/verified — never skip or cap silently.
+    tierWarnings: {
+      type: [String],
+      default: [],
+    },
     // Reference, brute-force, and generator code run ONLY in a browser Web Worker (never on server).
     referenceSolution: {
       type: String,
@@ -124,6 +168,16 @@ const problemSchema = new mongoose.Schema(
       type: String,
       enum: ['verified', 'unverified'],
       default: 'unverified',
+    },
+    verificationNote: {
+      type: String,
+      default: '',
+    },
+    // Set to true on new user problems or when constraints change so the UI
+    // automatically regenerates & re-verifies tests in a browser Web Worker.
+    testsStale: {
+      type: Boolean,
+      default: false,
     },
     concepts: {
       type: [String],

@@ -28,13 +28,94 @@ async function generateUniqueSlug(title) {
   return candidate;
 }
 
-// Build a clean default JS skeleton when the user hasn't provided starterCode yet.
+// Build a clean default JS skeleton from functionName and typed params.
 function buildDefaultStarterCode(functionName, params = []) {
   if (functionName) {
     const argList = params.map((p) => p.name).join(', ');
     return `function ${functionName}(${argList}) {\n  // Write your solution here\n}\n`;
   }
   return `// Write your JavaScript solution here\nfunction solve() {\n  \n}\n`;
+}
+
+function normalizeConstraints(constraints) {
+  if (!Array.isArray(constraints)) return [];
+  return constraints
+    .map((item) => {
+      if (typeof item === 'string') {
+        const description = item.trim();
+        return description ? { param: '', description } : null;
+      }
+      const description = String(item?.description || '').trim();
+      if (!description) return null;
+      const clean = {
+        param: String(item?.param || '').trim(),
+        description,
+      };
+      for (const key of ['min', 'max', 'minLength', 'maxLength']) {
+        if (typeof item[key] === 'number' && Number.isFinite(item[key])) {
+          clean[key] = item[key];
+        }
+      }
+      return clean;
+    })
+    .filter(Boolean);
+}
+
+function normalizeTests(rawTests) {
+  if (!Array.isArray(rawTests)) return [];
+  return rawTests
+    .filter(
+      (t) =>
+        t &&
+        typeof t.input === 'object' &&
+        t.input !== null &&
+        t.expected !== undefined
+    )
+    .map((t) => ({
+      input: t.input,
+      expected: t.expected,
+      isExample: Boolean(t.isExample),
+      explanation: String(t.explanation || '').trim(),
+      label: String(t.label || '').trim(),
+      sizeSummary: String(t.sizeSummary || '').trim(),
+    }));
+}
+
+const ALLOWED_SEED_TIERS = new Set([
+  'min-length',
+  'small',
+  'medium',
+  'large',
+  'max-length',
+  'all-min',
+  'all-max',
+]);
+const ALLOWED_VALUE_MODES = new Set(['random', 'all-min', 'all-max']);
+
+function normalizeSeedTests(rawSeedTests) {
+  if (!Array.isArray(rawSeedTests)) return [];
+  return rawSeedTests
+    .filter(
+      (s) =>
+        s &&
+        ALLOWED_SEED_TIERS.has(s.tier) &&
+        typeof s.seed === 'number' &&
+        Number.isFinite(s.seed) &&
+        typeof s.sizeHint === 'number' &&
+        Number.isFinite(s.sizeHint)
+    )
+    .map((s) => ({
+      label: String(s.label || s.tier).trim(),
+      tier: s.tier,
+      seed: Math.trunc(s.seed),
+      sizeHint: Math.max(0, Math.trunc(s.sizeHint)),
+      valueMode: ALLOWED_VALUE_MODES.has(s.valueMode) ? s.valueMode : 'random',
+      sizeSummary: String(s.sizeSummary || '').trim(),
+      cappedFrom:
+        typeof s.cappedFrom === 'number' && Number.isFinite(s.cappedFrom)
+          ? Math.trunc(s.cappedFrom)
+          : null,
+    }));
 }
 
 // Shared validation & normalization used by both createProblem and updateProblem.
@@ -50,6 +131,7 @@ function validateUserProblemBody(body = {}) {
     returnType = '',
     anyOrder = false,
     starterCode = '',
+    examples = [],
   } = body;
 
   if (!title || !String(title).trim()) {
@@ -102,31 +184,16 @@ function validateUserProblemBody(body = {}) {
     .map((c) => String(c).trim())
     .filter(Boolean);
 
-  // Normalize constraints from strings or objects
-  const cleanConstraints = Array.isArray(constraints)
-    ? constraints
-        .map((item) => {
-          if (typeof item === 'string') {
-            const description = item.trim();
-            return description ? { param: '', description } : null;
-          }
-          const description = String(item?.description || '').trim();
-          if (!description) return null;
-          return {
-            param: String(item?.param || '').trim(),
-            description,
-            ...(item.min !== undefined ? { min: item.min } : {}),
-            ...(item.max !== undefined ? { max: item.max } : {}),
-            ...(item.minLength !== undefined ? { minLength: item.minLength } : {}),
-            ...(item.maxLength !== undefined ? { maxLength: item.maxLength } : {}),
-          };
-        })
-        .filter(Boolean)
-    : [];
-
+  const cleanConstraints = normalizeConstraints(constraints);
   const cleanStarterCode = String(starterCode).trim()
     ? String(starterCode)
     : buildDefaultStarterCode(cleanFunctionName, cleanParams);
+
+  const cleanExamples = normalizeTests(
+    Array.isArray(examples)
+      ? examples.map((ex) => ({ ...ex, isExample: true }))
+      : []
+  );
 
   return {
     data: {
@@ -140,8 +207,13 @@ function validateUserProblemBody(body = {}) {
       returnType: cleanReturnType,
       anyOrder: Boolean(anyOrder),
       starterCode: cleanStarterCode,
+      examples: cleanExamples,
     },
   };
+}
+
+function serializeForComparison(value) {
+  return JSON.stringify(value ?? null);
 }
 
 /**
@@ -176,18 +248,26 @@ export async function listProblems(req, res, next) {
  * Fetches one problem for the editor and browser Web Worker runner.
  * Per AGENTS.md, referenceSolution may reach the browser so custom-input
  * expected outputs run ONLY in a browser Web Worker (never on the server).
+ * Note: easierProblem is populated ONLY with verification status (never title/statement)
+ * so easier problems stay hidden until Phase 7 offers them.
  */
 export async function getProblemBySlug(req, res, next) {
   try {
     const slug = req.params.slug.toLowerCase().trim();
-    const problem = await Problem.findOne({ slug }).lean();
+    const problem = await Problem.findOne({ slug })
+      .populate('easierProblem', 'verificationStatus verificationNote')
+      .lean();
 
     if (!problem) {
       return res.status(404).json({ error: `Problem "${slug}" not found.` });
     }
 
     const allTests = problem.tests || [];
+    const seedTests = problem.seedTests || [];
     const examples = allTests.filter((t) => t.isExample);
+    const easierProblemStatus = problem.easierProblem
+      ? problem.easierProblem.verificationStatus
+      : 'none';
 
     res.json({
       problem: {
@@ -206,10 +286,18 @@ export async function getProblemBySlug(req, res, next) {
         constraints: problem.constraints,
         examples,
         tests: allTests,
-        totalTests: allTests.length,
+        seedTests,
+        tierWarnings: problem.tierWarnings || [],
+        totalTests: allTests.length + seedTests.length,
         referenceSolution: problem.referenceSolution || '',
+        bruteForceSolution: problem.bruteForceSolution || '',
+        inputGenerator: problem.inputGenerator || '',
         anyOrder: problem.anyOrder,
         verificationStatus: problem.verificationStatus,
+        verificationNote: problem.verificationNote || '',
+        testsStale: Boolean(problem.testsStale),
+        easierProblemStatus,
+        easierProblemNote: problem.easierProblem?.verificationNote || '',
         concepts: problem.concepts,
         isEasierProblem: problem.isEasierProblem,
         createdAt: problem.createdAt,
@@ -223,6 +311,8 @@ export async function getProblemBySlug(req, res, next) {
 /**
  * POST /api/problems
  * Creates a user-added problem (source: "user").
+ * Sets testsStale = true so ProblemDetailPage automatically generates & verifies
+ * tests in a browser Web Worker right after saving.
  */
 export async function createProblem(req, res, next) {
   try {
@@ -231,15 +321,19 @@ export async function createProblem(req, res, next) {
       return res.status(400).json({ error });
     }
 
-    const slug = await generateUniqueSlug(data.title);
+    const { examples, ...problemFields } = data;
+    const slug = await generateUniqueSlug(problemFields.title);
 
     const created = await Problem.create({
-      ...data,
+      ...problemFields,
+      tests: examples,
       slug,
       source: 'user',
       isEasierProblem: false,
       easierProblem: null,
       verificationStatus: 'unverified',
+      verificationNote: '',
+      testsStale: true,
     });
 
     res.status(201).json({
@@ -260,7 +354,8 @@ export async function createProblem(req, res, next) {
 /**
  * PUT /api/problems/:slug
  * Updates a user-added problem (source: "user" only).
- * Sample problems cannot be edited through this endpoint.
+ * If constraints or function signature change, flags testsStale = true so tests
+ * regenerate automatically against the new constraints.
  */
 export async function updateProblem(req, res, next) {
   try {
@@ -282,7 +377,33 @@ export async function updateProblem(req, res, next) {
       return res.status(400).json({ error });
     }
 
-    Object.assign(existing, data);
+    const { examples, ...problemFields } = data;
+
+    const constraintsChanged =
+      serializeForComparison(existing.constraints) !==
+      serializeForComparison(problemFields.constraints);
+    const signatureChanged =
+      existing.functionName !== problemFields.functionName ||
+      serializeForComparison(existing.params) !==
+        serializeForComparison(problemFields.params) ||
+      Boolean(existing.anyOrder) !== Boolean(problemFields.anyOrder);
+
+    Object.assign(existing, problemFields);
+
+    if (examples.length > 0 && existing.tests.length === 0) {
+      existing.tests = examples;
+    }
+
+    if (constraintsChanged || signatureChanged) {
+      // Rebuild seedTests and re-verify against the new constraints
+      existing.seedTests = [];
+      existing.tierWarnings = [];
+      existing.testsStale = true;
+      existing.verificationStatus = 'unverified';
+      existing.verificationNote =
+        'Constraints or signature changed — rebuilding tests.';
+    }
+
     await existing.save();
 
     res.json({
@@ -293,8 +414,235 @@ export async function updateProblem(req, res, next) {
         difficulty: existing.difficulty,
         source: existing.source,
         verificationStatus: existing.verificationStatus,
+        testsStale: existing.testsStale,
       },
     });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * PUT /api/problems/:slug/generated-tests
+ * Persists browser-Web-Worker-verified tests, reference/brute/generator code,
+ * updated starterCode from signature, and (if provided) the hidden easier problem.
+ * Applies to source: "user" only. Never links an easier problem to an easier problem.
+ */
+export async function saveGeneratedTests(req, res, next) {
+  try {
+    const slug = req.params.slug.toLowerCase().trim();
+    const existing = await Problem.findOne({ slug });
+
+    if (!existing) {
+      return res.status(404).json({ error: `Problem "${slug}" not found.` });
+    }
+
+    if (existing.source !== 'user') {
+      return res.status(403).json({
+        error: 'Generated tests apply to user problems only.',
+      });
+    }
+
+    const {
+      stage = null,
+      functionName,
+      params,
+      returnType,
+      anyOrder,
+      constraints,
+      tests,
+      seedTests,
+      tierWarnings,
+      referenceSolution,
+      bruteForceSolution,
+      inputGenerator,
+      verificationStatus,
+      verificationNote,
+      easierProblem: easierPayload,
+    } = req.body || {};
+
+    // Stage 3 updates ONLY the linked hidden easier problem without touching main tests
+    if (stage !== 3) {
+      if (functionName && JS_IDENTIFIER_RE.test(String(functionName).trim())) {
+        existing.functionName = String(functionName).trim();
+      }
+      if (Array.isArray(params) && params.length > 0) {
+        const validParams = params.filter(
+          (p) =>
+            p?.name &&
+            JS_IDENTIFIER_RE.test(String(p.name).trim()) &&
+            PARAM_TYPES.includes(String(p.type || '').trim())
+        );
+        if (validParams.length > 0) {
+          existing.params = validParams.map((p) => ({
+            name: String(p.name).trim(),
+            type: String(p.type).trim(),
+          }));
+        }
+      }
+      if (returnType && PARAM_TYPES.includes(String(returnType).trim())) {
+        existing.returnType = String(returnType).trim();
+      }
+      if (typeof anyOrder === 'boolean') {
+        existing.anyOrder = anyOrder;
+      }
+      if (
+        Array.isArray(constraints) &&
+        constraints.length > 0 &&
+        existing.constraints.length === 0
+      ) {
+        existing.constraints = normalizeConstraints(constraints);
+      }
+
+      // Keep starterCode aligned with the generated function signature
+      if (existing.functionName) {
+        existing.starterCode = buildDefaultStarterCode(
+          existing.functionName,
+          existing.params
+        );
+      }
+
+      if (Array.isArray(tests)) {
+        existing.tests = normalizeTests(tests);
+      }
+      if (Array.isArray(seedTests)) {
+        existing.seedTests = normalizeSeedTests(seedTests);
+      }
+      if (Array.isArray(tierWarnings)) {
+        existing.tierWarnings = tierWarnings
+          .map((w) => String(w || '').trim())
+          .filter(Boolean);
+      }
+      if (typeof referenceSolution === 'string') {
+        existing.referenceSolution = referenceSolution;
+      }
+      if (typeof bruteForceSolution === 'string') {
+        existing.bruteForceSolution = bruteForceSolution;
+      }
+      if (typeof inputGenerator === 'string') {
+        existing.inputGenerator = inputGenerator;
+      }
+
+      // Stage 1 leaves testsStale = true until Stage 2 finishes verification
+      if (stage === 1) {
+        existing.testsStale = true;
+      } else {
+        if (verificationStatus) {
+          existing.verificationStatus =
+            verificationStatus === 'verified' ? 'verified' : 'unverified';
+        }
+        if (typeof verificationNote === 'string') {
+          existing.verificationNote = verificationNote.trim();
+        }
+        existing.testsStale = false;
+      }
+    }
+
+    // Save/update hidden easier problem (never make an easier problem for an easier problem)
+    if (easierPayload && !existing.isEasierProblem) {
+      const epParams = Array.isArray(easierPayload.params)
+        ? easierPayload.params.filter(
+            (p) =>
+              p?.name &&
+              JS_IDENTIFIER_RE.test(String(p.name).trim()) &&
+              PARAM_TYPES.includes(String(p.type || '').trim())
+          )
+        : [];
+      const epFn = JS_IDENTIFIER_RE.test(String(easierPayload.functionName || '').trim())
+        ? String(easierPayload.functionName).trim()
+        : '';
+
+      if (easierPayload.title && easierPayload.statement && epFn && epParams.length > 0) {
+        const epFields = {
+          title: String(easierPayload.title).trim(),
+          statement: String(easierPayload.statement).trim(),
+          difficulty: 'Easy',
+          source: 'user',
+          isEasierProblem: true,
+          easierProblem: null,
+          concepts: Array.isArray(easierPayload.concepts)
+            ? easierPayload.concepts.map((c) => String(c).trim()).filter(Boolean)
+            : [],
+          functionName: epFn,
+          params: epParams.map((p) => ({
+            name: String(p.name).trim(),
+            type: String(p.type).trim(),
+          })),
+          returnType: PARAM_TYPES.includes(String(easierPayload.returnType || '').trim())
+            ? String(easierPayload.returnType).trim()
+            : '',
+          anyOrder: Boolean(easierPayload.anyOrder),
+          constraints: normalizeConstraints(easierPayload.constraints),
+          starterCode: buildDefaultStarterCode(epFn, epParams),
+          tests: normalizeTests(easierPayload.tests),
+          referenceSolution: String(easierPayload.referenceSolution || ''),
+          bruteForceSolution: String(easierPayload.bruteForceSolution || ''),
+          inputGenerator: String(easierPayload.inputGenerator || ''),
+          verificationStatus:
+            easierPayload.verificationStatus === 'verified'
+              ? 'verified'
+              : 'unverified',
+          verificationNote: String(easierPayload.verificationNote || '').trim(),
+          testsStale: false,
+        };
+
+        if (existing.easierProblem) {
+          await Problem.findByIdAndUpdate(
+            existing.easierProblem,
+            { $set: epFields },
+            { runValidators: true }
+          );
+        } else {
+          const epSlug = await generateUniqueSlug(epFields.title);
+          const epDoc = await Problem.create({ ...epFields, slug: epSlug });
+          existing.easierProblem = epDoc._id;
+        }
+      }
+    }
+
+    await existing.save();
+
+    res.json({
+      saved: true,
+      verificationStatus: existing.verificationStatus,
+      totalTests: existing.tests.length + existing.seedTests.length,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * DELETE /api/problems/:slug
+ * Deletes a user-created problem (source: "user" only) along with its linked
+ * hidden easier problem so no orphan documents remain in MongoDB.
+ */
+export async function deleteProblem(req, res, next) {
+  try {
+    const slug = req.params.slug.toLowerCase().trim();
+    const existing = await Problem.findOne({ slug });
+
+    if (!existing) {
+      return res.status(404).json({ error: `Problem "${slug}" not found.` });
+    }
+
+    if (existing.source !== 'user') {
+      return res
+        .status(403)
+        .json({ error: 'Sample problems cannot be deleted.' });
+    }
+
+    if (existing.easierProblem) {
+      await Problem.deleteOne({
+        _id: existing.easierProblem,
+        source: 'user',
+        isEasierProblem: true,
+      });
+    }
+
+    await Problem.deleteOne({ _id: existing._id });
+
+    res.json({ deleted: true, slug: existing.slug });
   } catch (error) {
     next(error);
   }

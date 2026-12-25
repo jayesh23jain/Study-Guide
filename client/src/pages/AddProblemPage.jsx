@@ -40,15 +40,16 @@ export default function AddProblemPage() {
           </Link>
           <h1 className="page-title">Add Problem</h1>
           <p className="page-subtitle">
-            Paste any coding question to practice it in the editor. In Phase 2B,
-            this same form will also auto-fill fields, tests, and a hidden easier
-            problem with AI.
+            Paste a question or upload an image/PDF and click Auto-fill. Review
+            or edit any field and constraint, then save to automatically create
+            verified tests.
           </p>
         </div>
       </div>
 
       <ProblemForm
-        submitLabel="Save & Open in Editor"
+        mode="create"
+        submitLabel="Save & Create Tests"
         submitting={submitting}
         error={error}
         cancelTo="/problems"

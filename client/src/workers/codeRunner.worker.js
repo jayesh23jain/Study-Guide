@@ -1,13 +1,24 @@
 /**
  * Isolated browser Web Worker that executes user code and reference solutions.
+ * Supports:
+ * - mode "direct" (default): runs `code` on pre-supplied `args`.
+ * - mode "seed": deterministically generates a large input (up to 1,000,000 items)
+ *   from a saved `seedTest` inside the worker so massive arrays are never
+ *   stored in MongoDB or copied across postMessage.
+ *
  * Per AGENTS.md, NO user, AI-written, or reference code ever runs on the server.
- * If code enters an infinite loop, the main thread calls worker.terminate() after 3s.
+ * If code is slow or infinite-loops, the main thread calls worker.terminate() at 3s.
  */
+
+import {
+  describeInputSize,
+  formatTruncatedInput,
+  generateTierInput,
+} from '../utils/testTierPlanner.js';
 
 const MAX_LOG_LINES = 100;
 const JS_IDENTIFIER_RE = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/;
 
-// Safely stringify values passed to console.log (handles undefined, errors, cycles).
 function formatLogArg(value) {
   if (typeof value === 'string') return value;
   if (value === undefined) return 'undefined';
@@ -21,7 +32,6 @@ function formatLogArg(value) {
   }
 }
 
-// Detect the first declared function name when a user problem has no functionName yet.
 function detectFunctionName(code) {
   const fnDecl = code.match(/\bfunction\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(/);
   if (fnDecl) return fnDecl[1];
@@ -34,7 +44,6 @@ function detectFunctionName(code) {
   return 'solve';
 }
 
-// Ensure the return value can be sent via postMessage without throwing DataCloneError.
 function sanitizeReturnValue(value) {
   if (value === undefined) {
     return { serializable: true, value: undefined };
@@ -47,8 +56,27 @@ function sanitizeReturnValue(value) {
   }
 }
 
+function compileHelper(code, fnName) {
+  const silent = { log() {}, info() {}, warn() {}, error() {} };
+  const factory = new Function(
+    'console',
+    `"use strict";\n${code}\n;\nreturn typeof ${fnName} === "function" ? ${fnName} : null;`
+  );
+  return factory(silent);
+}
+
 self.onmessage = (event) => {
-  const { code, functionName, args = [] } = event.data || {};
+  const {
+    mode = 'direct',
+    code,
+    functionName,
+    args = [],
+    seedTest = null,
+    inputGenerator = '',
+    params = [],
+    constraints = [],
+  } = event.data || {};
+
   const logs = [];
   let logsTruncated = false;
 
@@ -63,7 +91,6 @@ self.onmessage = (event) => {
     });
   };
 
-  // Shadow console inside the evaluated code so all user logs are captured cleanly.
   const capturedConsole = {
     log: (...items) => recordLog('log', items),
     info: (...items) => recordLog('log', items),
@@ -71,7 +98,8 @@ self.onmessage = (event) => {
     error: (...items) => recordLog('error', items),
   };
 
-  const targetName = (functionName || '').trim() || detectFunctionName(code || '');
+  const targetName =
+    (functionName || '').trim() || detectFunctionName(code || '');
   if (!JS_IDENTIFIER_RE.test(targetName)) {
     self.postMessage({
       status: 'error',
@@ -83,10 +111,52 @@ self.onmessage = (event) => {
     return;
   }
 
+  let execArgs = args;
+  let sizeSummary = '';
+  let inputDisplay = '';
+
+  // Seed mode: deterministically rebuild the large input inside this worker
+  if (mode === 'seed' && seedTest) {
+    let genFn = null;
+    if (inputGenerator) {
+      try {
+        genFn = compileHelper(inputGenerator, 'generateInput');
+      } catch {
+        genFn = null;
+      }
+    }
+
+    const built = generateTierInput({
+      seed: seedTest.seed,
+      params,
+      constraints,
+      inputGeneratorFn: genFn,
+      options: {
+        tier: seedTest.tier,
+        targetLength: seedTest.sizeHint,
+        valueMode: seedTest.valueMode,
+      },
+    });
+
+    if (!built.ok) {
+      self.postMessage({
+        status: 'error',
+        errorName: 'ConstraintError',
+        error: `Could not generate constraint-valid input for ${seedTest.label}: ${built.error}`,
+        logs,
+        runtimeMs: 0,
+      });
+      return;
+    }
+
+    sizeSummary = describeInputSize(built.input, params);
+    inputDisplay = formatTruncatedInput(built.input, params);
+    execArgs = params.map((p) => built.input[p.name]);
+  }
+
   const startedAt = performance.now();
 
   try {
-    // Compile the code and return the target function so we can invoke it with cloned args.
     const factory = new Function(
       'console',
       `"use strict";\n${code}\n;\nreturn typeof ${targetName} === "function" ? ${targetName} : null;`
@@ -101,13 +171,15 @@ self.onmessage = (event) => {
         error: `Function "${targetName}" was not found. Make sure you define function ${targetName}(...).`,
         logs,
         runtimeMs: Math.round((performance.now() - startedAt) * 100) / 100,
+        sizeSummary,
+        inputDisplay,
       });
       return;
     }
 
-    // Clone args so mutating arrays inside user code never affects displayed inputs.
-    const clonedArgs = structuredClone(args);
-    const rawResult = userFn(...clonedArgs);
+    // For direct mode, clone args; for seed mode, built.input is already fresh per worker
+    const callArgs = mode === 'seed' ? execArgs : structuredClone(execArgs);
+    const rawResult = userFn(...callArgs);
     const runtimeMs = Math.round((performance.now() - startedAt) * 100) / 100;
 
     if (logsTruncated) {
@@ -125,6 +197,8 @@ self.onmessage = (event) => {
       usedFunctionName: targetName,
       logs,
       runtimeMs,
+      sizeSummary,
+      inputDisplay,
     });
   } catch (err) {
     const runtimeMs = Math.round((performance.now() - startedAt) * 100) / 100;
@@ -134,6 +208,8 @@ self.onmessage = (event) => {
       error: err?.message || String(err),
       logs,
       runtimeMs,
+      sizeSummary,
+      inputDisplay,
     });
   }
 };

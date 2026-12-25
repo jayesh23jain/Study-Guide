@@ -12,6 +12,7 @@ export default function ProblemsPage() {
   const [filter, setFilter] = useState('all');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [deletingSlug, setDeletingSlug] = useState(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -45,6 +46,34 @@ export default function ProblemsPage() {
       cancelled = true;
     };
   }, [filter]);
+
+  async function handleDelete(event, problem) {
+    event.preventDefault();
+    event.stopPropagation();
+
+    const confirmed = window.confirm(
+      `Delete "${problem.title}"? This will also remove its generated tests and hidden warm-up problem.`
+    );
+    if (!confirmed) return;
+
+    setDeletingSlug(problem.slug);
+    setError(null);
+    try {
+      const response = await fetch(
+        `/api/problems/${encodeURIComponent(problem.slug)}`,
+        { method: 'DELETE' }
+      );
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.error || `Delete failed (HTTP ${response.status})`);
+      }
+      setProblems((prev) => prev.filter((p) => p.slug !== problem.slug));
+    } catch (err) {
+      setError(err.message || 'Could not delete problem');
+    } finally {
+      setDeletingSlug(null);
+    }
+  }
 
   return (
     <section className="page-container">
@@ -142,6 +171,18 @@ export default function ProblemsPage() {
                 >
                   {problem.difficulty}
                 </span>
+
+                {problem.source === 'user' && (
+                  <button
+                    type="button"
+                    className="btn-danger"
+                    disabled={deletingSlug === problem.slug}
+                    onClick={(e) => handleDelete(e, problem)}
+                  >
+                    {deletingSlug === problem.slug ? 'Deleting...' : 'Delete'}
+                  </button>
+                )}
+
                 <span className="problem-card-arrow">Open &rarr;</span>
               </div>
             </Link>

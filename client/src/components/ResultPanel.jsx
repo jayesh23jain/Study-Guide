@@ -2,6 +2,14 @@ import { useEffect, useState } from 'react';
 
 function formatOutput(value) {
   if (value === undefined) return 'undefined';
+  if (Array.isArray(value) && value.length > 20) {
+    const head = value.slice(0, 8).map((v) => JSON.stringify(v)).join(', ');
+    const tail = value.slice(-2).map((v) => JSON.stringify(v)).join(', ');
+    return `[${head}, ..., ${tail}] (${value.length.toLocaleString('en-US')} items)`;
+  }
+  if (typeof value === 'string' && value.length > 160) {
+    return `"${value.slice(0, 120)}..." (${value.length.toLocaleString('en-US')} chars)`;
+  }
   try {
     return JSON.stringify(value);
   } catch {
@@ -26,15 +34,35 @@ function ConsoleBlock({ logs }) {
   );
 }
 
-/**
- * Displays results from Run (custom input) and Submit (all tests),
- * including Expected vs Actual, Actual-only for user problems without expected
- * output, runtime errors, 3-second timeouts, and captured console logs.
- */
-export default function ResultPanel({ running, runResult, submitResult, activeMode }) {
-  const [selectedCaseIndex, setSelectedCaseIndex] = useState(0);
+function UnverifiedWarning({ verificationNote }) {
+  return (
+    <div className="unverified-warning" role="status">
+      <strong>Unverified tests:</strong> These generated tests could not be
+      fully verified against examples and 200 random brute-force runs. A
+      mismatch here may be an issue with the generated tests rather than a bug
+      in your code.
+      {verificationNote ? ` (${verificationNote})` : ''}
+    </div>
+  );
+}
 
-  // Auto-select the first failing test case whenever a new Submit finishes
+/**
+ * Displays results from Run (custom input) and Submit (all tests, including
+ * large seed-generated tests), showing each test's tier label, input size,
+ * Expected vs Actual, Time Limit Exceeded when slow, and visible tier warnings.
+ */
+export default function ResultPanel({
+  running,
+  runResult,
+  submitResult,
+  activeMode,
+  verificationStatus = 'verified',
+  verificationNote = '',
+  tierWarnings = [],
+}) {
+  const [selectedCaseIndex, setSelectedCaseIndex] = useState(0);
+  const isUnverified = verificationStatus === 'unverified';
+
   useEffect(() => {
     if (submitResult?.cases?.length) {
       const firstFail = submitResult.cases.findIndex((c) => !c.passed);
@@ -47,7 +75,7 @@ export default function ResultPanel({ running, runResult, submitResult, activeMo
       <div className="runner-panel-body">
         <div className="status-banner">
           <span className="status-dot warn" />
-          <span>Running in browser Web Worker (3s timeout)...</span>
+          <span>Running in browser Web Worker (3s timeout per test)...</span>
         </div>
       </div>
     );
@@ -59,9 +87,9 @@ export default function ResultPanel({ running, runResult, submitResult, activeMo
       return (
         <div className="runner-panel-body">
           <div className="hint-box" style={{ marginTop: 0 }}>
-            This problem has no saved test cases yet. Use{' '}
-            <code>Run</code> with custom input to test your code and inspect the
-            output (Phase 2B will auto-generate tests for user problems).
+            This problem has no saved test cases yet. Click{' '}
+            <code>Retry</code> in the test-generation banner above or use{' '}
+            <code>Run</code> with custom input to test your code.
           </div>
         </div>
       );
@@ -69,36 +97,75 @@ export default function ResultPanel({ running, runResult, submitResult, activeMo
 
     const { passedCount, totalCount, allPassed, cases } = submitResult;
     const activeCase = cases[selectedCaseIndex] || cases[0];
+    const hasTimeout = cases.some((c) => c.status === 'timeout');
+
+    const summaryBannerClass = allPassed
+      ? 'connected'
+      : isUnverified && !hasTimeout
+        ? 'warning'
+        : 'error';
+    const summaryDotClass = allPassed
+      ? 'ok'
+      : isUnverified && !hasTimeout
+        ? 'warn'
+        : 'err';
+
+    const summaryText = allPassed
+      ? isUnverified
+        ? `Matched all ${passedCount} / ${totalCount} unverified tests`
+        : `Accepted — All ${passedCount} / ${totalCount} tests passed`
+      : hasTimeout
+        ? `Time Limit Exceeded — ${passedCount} / ${totalCount} tests passed`
+        : isUnverified
+          ? `${passedCount} / ${totalCount} matched (unverified tests — mismatches may not be your mistake)`
+          : `${passedCount} / ${totalCount} tests passed`;
 
     return (
       <div className="runner-panel-body">
-        <div
-          className={`status-banner ${allPassed ? 'connected' : 'error'}`}
-        >
-          <span className={`status-dot ${allPassed ? 'ok' : 'err'}`} />
-          <span>
-            {allPassed
-              ? `Accepted — All ${passedCount} / ${totalCount} tests passed`
-              : `${passedCount} / ${totalCount} tests passed`}
-          </span>
+        {isUnverified && (
+          <UnverifiedWarning verificationNote={verificationNote} />
+        )}
+
+        {tierWarnings.length > 0 && (
+          <div className="unverified-warning">
+            <strong>Test size notices:</strong>
+            <ul className="tier-warning-list">
+              {tierWarnings.map((w, idx) => (
+                <li key={idx}>{w}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        <div className={`status-banner ${summaryBannerClass}`}>
+          <span className={`status-dot ${summaryDotClass}`} />
+          <span>{summaryText}</span>
         </div>
 
         <div className="case-tabs" role="tablist">
-          {cases.map((item, idx) => (
-            <button
-              key={idx}
-              type="button"
-              role="tab"
-              aria-selected={idx === selectedCaseIndex}
-              className={`case-tab ${idx === selectedCaseIndex ? 'active' : ''}`}
-              onClick={() => setSelectedCaseIndex(idx)}
-            >
-              <span
-                className={`status-dot ${item.passed ? 'ok' : 'err'}`}
-              />
-              <span>Case {idx + 1}</span>
-            </button>
-          ))}
+          {cases.map((item, idx) => {
+            const caseDot = item.passed
+              ? 'ok'
+              : item.status === 'ok' && isUnverified
+                ? 'warn'
+                : 'err';
+            return (
+              <button
+                key={idx}
+                type="button"
+                role="tab"
+                aria-selected={idx === selectedCaseIndex}
+                className={`case-tab ${idx === selectedCaseIndex ? 'active' : ''}`}
+                onClick={() => setSelectedCaseIndex(idx)}
+              >
+                <span className={`status-dot ${caseDot}`} />
+                <span>{item.label || `Case ${idx + 1}`}</span>
+                {item.status === 'timeout' && (
+                  <span className="case-tle-tag">TLE</span>
+                )}
+              </button>
+            );
+          })}
         </div>
 
         {activeCase && (
@@ -106,7 +173,11 @@ export default function ResultPanel({ running, runResult, submitResult, activeMo
             <div className="result-meta-row">
               <span
                 className={`badge ${
-                  activeCase.passed ? 'badge-diff-easy' : 'badge-diff-hard'
+                  activeCase.passed
+                    ? 'badge-diff-easy'
+                    : activeCase.status === 'ok' && isUnverified
+                      ? 'badge-diff-medium'
+                      : 'badge-diff-hard'
                 }`}
               >
                 {activeCase.passed
@@ -115,8 +186,21 @@ export default function ResultPanel({ running, runResult, submitResult, activeMo
                     ? 'Time Limit Exceeded'
                     : activeCase.status === 'error'
                       ? activeCase.errorName || 'Runtime Error'
-                      : 'Wrong Answer'}
+                      : isUnverified
+                        ? 'Mismatch (Unverified Tests)'
+                        : 'Wrong Answer'}
               </span>
+
+              {activeCase.sizeSummary && (
+                <span className="badge badge-size">
+                  Size: {activeCase.sizeSummary}
+                </span>
+              )}
+
+              {activeCase.isLargeSeed && (
+                <span className="badge badge-neutral">Web Worker seed</span>
+              )}
+
               <span className="muted-inline">
                 Runtime: {activeCase.runtimeMs} ms
               </span>
@@ -131,7 +215,11 @@ export default function ResultPanel({ running, runResult, submitResult, activeMo
 
             {activeCase.status !== 'ok' ? (
               <div className="result-section">
-                <div className="result-label">Error</div>
+                <div className="result-label">
+                  {activeCase.status === 'timeout'
+                    ? 'Time Limit Exceeded'
+                    : 'Error'}
+                </div>
                 <pre className="result-code result-code-err">
                   {activeCase.error}
                 </pre>
@@ -142,7 +230,11 @@ export default function ResultPanel({ running, runResult, submitResult, activeMo
                   <div className="result-label">Actual Output</div>
                   <pre
                     className={`result-code ${
-                      activeCase.passed ? 'result-code-ok' : 'result-code-err'
+                      activeCase.passed
+                        ? 'result-code-ok'
+                        : isUnverified
+                          ? 'result-code-warn'
+                          : 'result-code-err'
                     }`}
                   >
                     {formatOutput(activeCase.actual)}
@@ -150,7 +242,9 @@ export default function ResultPanel({ running, runResult, submitResult, activeMo
                 </div>
 
                 <div className="result-section">
-                  <div className="result-label">Expected Output</div>
+                  <div className="result-label">
+                    Expected Output{isUnverified ? ' (Unverified)' : ''}
+                  </div>
                   <pre className="result-code">
                     {formatOutput(activeCase.expected)}
                   </pre>
@@ -168,13 +262,25 @@ export default function ResultPanel({ running, runResult, submitResult, activeMo
   // Run (custom input) mode
   if (activeMode === 'run' && runResult) {
     const isError = runResult.status === 'error' || runResult.status === 'timeout';
+    const isUnverifiedMismatch =
+      !isError && runResult.hasExpected && !runResult.passed && isUnverified;
+
     const bannerClass = isError
       ? 'error'
-      : runResult.hasExpected
-        ? runResult.passed
-          ? 'connected'
-          : 'error'
-        : 'connected';
+      : isUnverifiedMismatch
+        ? 'warning'
+        : runResult.hasExpected
+          ? runResult.passed
+            ? 'connected'
+            : 'error'
+          : 'connected';
+
+    const bannerDot =
+      bannerClass === 'connected'
+        ? 'ok'
+        : bannerClass === 'warning'
+          ? 'warn'
+          : 'err';
 
     const bannerText =
       runResult.status === 'timeout'
@@ -183,18 +289,22 @@ export default function ResultPanel({ running, runResult, submitResult, activeMo
           ? `${runResult.errorName || 'Error'}`
           : runResult.hasExpected
             ? runResult.passed
-              ? 'Passed Custom Input'
-              : 'Wrong Answer'
+              ? isUnverified
+                ? 'Matched Reference (Unverified Tests)'
+                : 'Passed Custom Input'
+              : isUnverified
+                ? 'Mismatch vs Reference (Unverified Tests — may not be your mistake)'
+                : 'Wrong Answer'
             : 'Ran Successfully';
 
     return (
       <div className="runner-panel-body">
+        {isUnverified && runResult.hasExpected && (
+          <UnverifiedWarning verificationNote={verificationNote} />
+        )}
+
         <div className={`status-banner ${bannerClass}`}>
-          <span
-            className={`status-dot ${
-              bannerClass === 'connected' ? 'ok' : 'err'
-            }`}
-          />
+          <span className={`status-dot ${bannerDot}`} />
           <span>{bannerText}</span>
           <span className="banner-runtime">{runResult.runtimeMs} ms</span>
         </div>
@@ -208,7 +318,11 @@ export default function ResultPanel({ running, runResult, submitResult, activeMo
 
         {isError ? (
           <div className="result-section">
-            <div className="result-label">Error Details</div>
+            <div className="result-label">
+              {runResult.status === 'timeout'
+                ? 'Time Limit Exceeded'
+                : 'Error Details'}
+            </div>
             <pre className="result-code result-code-err">{runResult.error}</pre>
           </div>
         ) : runResult.hasExpected ? (
@@ -217,7 +331,11 @@ export default function ResultPanel({ running, runResult, submitResult, activeMo
               <div className="result-label">Actual Output</div>
               <pre
                 className={`result-code ${
-                  runResult.passed ? 'result-code-ok' : 'result-code-err'
+                  runResult.passed
+                    ? 'result-code-ok'
+                    : isUnverified
+                      ? 'result-code-warn'
+                      : 'result-code-err'
                 }`}
               >
                 {formatOutput(runResult.actual)}
@@ -225,7 +343,9 @@ export default function ResultPanel({ running, runResult, submitResult, activeMo
             </div>
 
             <div className="result-section">
-              <div className="result-label">Expected Output</div>
+              <div className="result-label">
+                Expected Output{isUnverified ? ' (Unverified)' : ''}
+              </div>
               <pre className="result-code">
                 {formatOutput(runResult.expected)}
               </pre>
