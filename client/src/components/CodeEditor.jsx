@@ -1,10 +1,54 @@
+import { useEffect, useRef } from 'react';
 import Editor from '@monaco-editor/react';
 
 /**
- * Thin wrapper around Monaco Editor configured for Phase 1:
- * JavaScript only (v1), VS Code dark theme, and clean defaults.
+ * Thin wrapper around Monaco Editor configured for JavaScript + VS Code dark theme.
+ * Supports highlighting an active line in coral during Phase 3 Dry Run.
  */
-export default function CodeEditor({ value, onChange }) {
+export default function CodeEditor({ value, onChange, highlightedLine = null }) {
+  const editorRef = useRef(null);
+  const decorationsRef = useRef(null);
+
+  function handleMount(editor) {
+    editorRef.current = editor;
+    decorationsRef.current = editor.createDecorationsCollection([]);
+  }
+
+  useEffect(() => {
+    const editor = editorRef.current;
+    const decorations = decorationsRef.current;
+    if (!editor || !decorations) return;
+
+    const model = editor.getModel();
+    if (!highlightedLine || !model) {
+      decorations.clear();
+      return;
+    }
+
+    const lineCount = model.getLineCount();
+    const safeLine = Math.max(1, Math.min(highlightedLine, lineCount));
+
+    decorations.set([
+      {
+        range: {
+          startLineNumber: safeLine,
+          startColumn: 1,
+          endLineNumber: safeLine,
+          endColumn: 1,
+        },
+        options: {
+          isWholeLine: true,
+          className: 'dry-run-active-line',
+          linesDecorationsClassName: 'dry-run-active-gutter',
+        },
+      },
+    ]);
+
+    // Scroll strictly inside Monaco's own viewport (ScrollType.Immediate = 1)
+    // so the outer page never scrolls while stepping through a dry run.
+    editor.revealLineInCenterIfOutsideViewport(safeLine, 1);
+  }, [highlightedLine, value]);
+
   return (
     <div className="editor-mount">
       <Editor
@@ -12,10 +56,9 @@ export default function CodeEditor({ value, onChange }) {
         defaultLanguage="javascript"
         theme="vs-dark"
         value={value}
+        onMount={handleMount}
         onChange={(nextValue) => onChange(nextValue ?? '')}
-        loading={
-          <div className="editor-loading">Loading Monaco Editor...</div>
-        }
+        loading={<div className="editor-loading">Loading Monaco Editor...</div>}
         options={{
           fontSize: 14,
           fontFamily:

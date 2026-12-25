@@ -3,6 +3,10 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import CodeEditor from '../components/CodeEditor.jsx';
 import TestInputPanel from '../components/TestInputPanel.jsx';
 import ResultPanel from '../components/ResultPanel.jsx';
+import DryRunPlayer, {
+  DryRunControlsBar,
+  DryRunInspector,
+} from '../components/DryRunPlayer.jsx';
 import {
   formatParamForInput,
   getDefaultInputText,
@@ -18,6 +22,7 @@ import {
   runCodeInWorker,
   runSeedTestInWorker,
 } from '../utils/runInWorker.js';
+import { runDryRunInWorker } from '../utils/runDryRunInWorker.js';
 import { areOutputsEqual } from '../utils/compareOutputs.js';
 import {
   runLocalTierUpgrade,
@@ -76,11 +81,22 @@ export default function ProblemDetailPage() {
   // Runner & input state
   const [rawInputs, setRawInputs] = useState({});
   const [freeformArgsText, setFreeformArgsText] = useState('');
-  const [bottomTab, setBottomTab] = useState('input'); // 'input' | 'result'
+  const [bottomTab, setBottomTab] = useState('input'); // 'input' | 'result' | 'dryrun'
   const [running, setRunning] = useState(false);
   const [activeMode, setActiveMode] = useState(null); // 'run' | 'submit'
   const [runResult, setRunResult] = useState(null);
   const [submitResult, setSubmitResult] = useState(null);
+
+  // Phase 3 Dry Run state & dedicated full-viewport layout state
+  const [dryRunMode, setDryRunMode] = useState(false);
+  const [showStatementInDryRun, setShowStatementInDryRun] = useState(false);
+  const [dryRunPhase, setDryRunPhase] = useState('idle'); // 'idle' | 'preparing' | 'running' | 'ready'
+  const [dryRunData, setDryRunData] = useState(null);
+  const [dryRunStepIndex, setDryRunStepIndex] = useState(0);
+  const [dryRunPlaying, setDryRunPlaying] = useState(false);
+  const [splitPercent, setSplitPercent] = useState(52);
+  const [draggingSplit, setDraggingSplit] = useState(false);
+  const splitContainerRef = useRef(null);
 
   // Staged test creation state (Stage 1 -> Stage 2 -> Stage 3)
   const [stages, setStages] = useState(INITIAL_STAGES);
@@ -315,6 +331,12 @@ export default function ProblemDetailPage() {
       setError(null);
       setRunResult(null);
       setSubmitResult(null);
+      setDryRunMode(false);
+      setShowStatementInDryRun(false);
+      setDryRunData(null);
+      setDryRunPhase('idle');
+      setDryRunStepIndex(0);
+      setDryRunPlaying(false);
       setActiveMode(null);
       setBottomTab('input');
       setStages(INITIAL_STAGES);
@@ -468,12 +490,144 @@ export default function ProblemDetailPage() {
   // - Submit is enabled as soon as Stage 2 finishes (not blocked by Stage 3).
   const stage1Busy = stages.stage1.status === 'running';
   const stage2Busy = stages.stage2.status === 'running';
+  const dryRunBusy = dryRunPhase === 'preparing' || dryRunPhase === 'running';
   const waitingForExamples =
     stages.stage1.noExamples &&
     (problem?.totalTests || 0) === 0 &&
     stage2Busy;
-  const runDisabled = running || stage1Busy || waitingForExamples;
-  const submitDisabled = running || stage1Busy || stage2Busy;
+  const runDisabled = running || dryRunBusy || stage1Busy || waitingForExamples;
+  const submitDisabled = running || dryRunBusy || stage1Busy || stage2Busy;
+
+  function handleCodeChange(nextCode) {
+    setCode(nextCode);
+    // Clear stale line highlight when editing code
+    if (dryRunData) {
+      setDryRunData(null);
+      setDryRunPhase('idle');
+      setDryRunStepIndex(0);
+    }
+  }
+
+  // Auto-play timer for Dry Run mode
+  const dryRunStepCount = dryRunData?.steps?.length || 0;
+  useEffect(() => {
+    if (!dryRunPlaying || dryRunStepCount === 0) return undefined;
+    if (dryRunStepIndex >= dryRunStepCount - 1) {
+      setDryRunPlaying(false);
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      setDryRunStepIndex((prev) => Math.min(dryRunStepCount - 1, prev + 1));
+    }, 480);
+    return () => clearTimeout(timer);
+  }, [dryRunPlaying, dryRunStepIndex, dryRunStepCount]);
+
+  // Left/Right arrow keys step Back/Next while in Dry Run mode when editor is NOT focused
+  useEffect(() => {
+    if (!dryRunMode || dryRunStepCount === 0) return undefined;
+
+    function handleKeyDown(event) {
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+
+      const active = document.activeElement;
+      if (active?.closest?.('.monaco-editor')) return;
+      if (
+        active &&
+        (active.tagName === 'INPUT' ||
+          active.tagName === 'TEXTAREA' ||
+          active.tagName === 'SELECT' ||
+          active.isContentEditable)
+      ) {
+        return;
+      }
+
+      event.preventDefault();
+      setDryRunPlaying(false);
+      if (event.key === 'ArrowLeft') {
+        setDryRunStepIndex((prev) => Math.max(0, prev - 1));
+      } else {
+        setDryRunStepIndex((prev) => Math.min(dryRunStepCount - 1, prev + 1));
+      }
+    }
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [dryRunMode, dryRunStepCount]);
+
+  // Draggable divider between Code (left) and Variables (right) in Dry Run mode
+  function handleDividerPointerDown(event) {
+    event.preventDefault();
+    setDraggingSplit(true);
+
+    const handleMove = (moveEvent) => {
+      const container = splitContainerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const pct = ((moveEvent.clientX - rect.left) / rect.width) * 100;
+      setSplitPercent(Math.max(25, Math.min(75, pct)));
+    };
+
+    const handleUp = () => {
+      setDraggingSplit(false);
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointercancel', handleUp);
+    };
+
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleUp);
+    window.addEventListener('pointercancel', handleUp);
+  }
+
+  function handleExitDryRun() {
+    setDryRunPlaying(false);
+    setDryRunMode(false);
+    setShowStatementInDryRun(false);
+  }
+
+  /**
+   * Phase 3 Dry Run: enters dedicated full-viewport Dry Run layout, lazy-loads
+   * Babel in a Web Worker, instruments user code, and traces up to 500 steps.
+   */
+  async function handleDryRun() {
+    if (!problem || runDisabled) return;
+
+    if (hasInputError) {
+      setDryRunMode(false);
+      setBottomTab('input');
+      return;
+    }
+
+    // Blur Monaco so Left/Right arrow keys work immediately for stepping
+    if (document.activeElement?.closest?.('.monaco-editor')) {
+      document.activeElement.blur();
+    }
+
+    const hasTypedParams = (problem.params || []).length > 0;
+    const args = hasTypedParams
+      ? problem.params.map((p) => parsedParams[p.name].value)
+      : freeformParsed.args;
+
+    setDryRunMode(true);
+    setShowStatementInDryRun(false);
+    setDryRunPlaying(false);
+    setDryRunData(null);
+    setDryRunStepIndex(0);
+    setDryRunPhase('preparing');
+
+    const trace = await runDryRunInWorker({
+      code,
+      functionName: problem.functionName,
+      args,
+      onPhaseChange: (nextPhase) => setDryRunPhase(nextPhase),
+    });
+
+    setDryRunData(trace);
+    setDryRunStepIndex(0);
+    setDryRunPhase('ready');
+  }
 
   /**
    * Run on custom input inside a browser Web Worker (3s timeout).
@@ -831,6 +985,147 @@ export default function ProblemDetailPage() {
     return '';
   };
 
+  const activeDryRunLine =
+    (dryRunMode || bottomTab === 'dryrun') &&
+    dryRunData?.steps?.length > 0 &&
+    dryRunData.steps[dryRunStepIndex]
+      ? dryRunData.steps[dryRunStepIndex].line
+      : null;
+
+  // Dedicated zero-page-scroll Dry Run Mode layout:
+  // Statement hidden by default (toggleable), Code on left, Variables on right,
+  // draggable divider between them, and controls fixed at the bottom.
+  if (dryRunMode) {
+    return (
+      <div
+        className={`dry-run-workspace ${draggingSplit ? 'is-dragging' : ''}`}
+      >
+        <div className="dry-run-topbar">
+          <div className="editor-tab">
+            <span className="editor-tab-dot" />
+            <span>{fileName}</span>
+            <span className="badge badge-size">Dry Run</span>
+            <span className="muted-inline">{problem.title}</span>
+          </div>
+
+          <div className="editor-toolbar-actions">
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => setShowStatementInDryRun((prev) => !prev)}
+            >
+              {showStatementInDryRun ? 'Hide Statement' : 'Show Statement'}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={dryRunBusy}
+              onClick={handleDryRun}
+            >
+              {dryRunPhase === 'preparing'
+                ? 'Preparing...'
+                : dryRunPhase === 'running'
+                  ? 'Tracing...'
+                  : 'Re-run'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleExitDryRun}
+            >
+              Exit dry run
+            </button>
+          </div>
+        </div>
+
+        <div className="dry-run-middle">
+          {showStatementInDryRun && (
+            <aside className="dry-statement-drawer" aria-label="Problem statement">
+              <div className="dry-drawer-head">
+                <span className="panel-title">{problem.title}</span>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => setShowStatementInDryRun(false)}
+                >
+                  Hide
+                </button>
+              </div>
+              <div className="statement-block">{problem.statement}</div>
+              {signature && (
+                <div className="detail-section">
+                  <h2 className="detail-heading">Function Signature</h2>
+                  <pre className="code-block">{signature}</pre>
+                </div>
+              )}
+              {problem.constraints?.length > 0 && (
+                <div className="detail-section">
+                  <h2 className="detail-heading">Constraints</h2>
+                  <ul className="constraints-list">
+                    {problem.constraints.map((c, idx) => (
+                      <li key={idx}>
+                        <code>{c.description}</code>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </aside>
+          )}
+
+          <div className="dry-run-panes" ref={splitContainerRef}>
+            <section
+              className="dry-run-code-pane"
+              style={{ flexBasis: `${splitPercent}%` }}
+              aria-label="Code editor"
+            >
+              <CodeEditor
+                value={code}
+                onChange={handleCodeChange}
+                highlightedLine={activeDryRunLine}
+              />
+            </section>
+
+            <div
+              className="dry-run-divider"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize code and variables panes"
+              onPointerDown={handleDividerPointerDown}
+            />
+
+            <section
+              className="dry-run-vars-pane"
+              aria-label="Variables and execution state"
+            >
+              <DryRunInspector
+                phase={dryRunPhase}
+                dryRunData={dryRunData}
+                currentStepIndex={dryRunStepIndex}
+              />
+            </section>
+          </div>
+        </div>
+
+        <DryRunControlsBar
+          dryRunData={dryRunData}
+          currentStepIndex={dryRunStepIndex}
+          onStepChange={setDryRunStepIndex}
+          isPlaying={dryRunPlaying}
+          onStopPlay={() => setDryRunPlaying(false)}
+          onTogglePlay={() => {
+            if (dryRunStepIndex >= dryRunStepCount - 1) {
+              setDryRunStepIndex(0);
+              setDryRunPlaying(true);
+            } else {
+              setDryRunPlaying((prev) => !prev);
+            }
+          }}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="workspace-split">
       {/* Left Pane: Problem Description & Staged Test Generation Status */}
@@ -1087,10 +1382,23 @@ export default function ProblemDetailPage() {
             <button
               type="button"
               className="btn-secondary"
-              disabled={running || stage1Busy}
-              onClick={() => setCode(problem.starterCode || '')}
+              disabled={running || dryRunBusy || stage1Busy}
+              onClick={() => handleCodeChange(problem.starterCode || '')}
             >
               Reset
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={runDisabled}
+              title="Step through your code line-by-line on the current Test Input"
+              onClick={handleDryRun}
+            >
+              {dryRunPhase === 'preparing'
+                ? 'Preparing...'
+                : dryRunPhase === 'running'
+                  ? 'Tracing...'
+                  : 'Dry run'}
             </button>
             <button
               type="button"
@@ -1130,7 +1438,11 @@ export default function ProblemDetailPage() {
         </div>
 
         <div className="editor-area">
-          <CodeEditor value={code} onChange={setCode} />
+          <CodeEditor
+            value={code}
+            onChange={handleCodeChange}
+            highlightedLine={activeDryRunLine}
+          />
         </div>
 
         <div className="runner-drawer">
@@ -1155,6 +1467,18 @@ export default function ProblemDetailPage() {
               <span>Result &amp; Console</span>
               {resultTabDot && <span className={`status-dot ${resultTabDot}`} />}
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={bottomTab === 'dryrun'}
+              className={`drawer-tab ${bottomTab === 'dryrun' ? 'active' : ''}`}
+              onClick={() => setBottomTab('dryrun')}
+            >
+              <span>Dry Run</span>
+              {dryRunData?.steps?.length > 0 && (
+                <span className="status-dot ok" />
+              )}
+            </button>
           </div>
 
           {bottomTab === 'input' ? (
@@ -1169,7 +1493,7 @@ export default function ProblemDetailPage() {
               freeformParsed={freeformParsed}
               onChangeFreeformArgs={setFreeformArgsText}
             />
-          ) : (
+          ) : bottomTab === 'result' ? (
             <ResultPanel
               running={running}
               runResult={runResult}
@@ -1180,6 +1504,13 @@ export default function ProblemDetailPage() {
               }
               verificationNote={problem.verificationNote}
               tierWarnings={problem.tierWarnings}
+            />
+          ) : (
+            <DryRunPlayer
+              phase={dryRunPhase}
+              dryRunData={dryRunData}
+              currentStepIndex={dryRunStepIndex}
+              onStepChange={setDryRunStepIndex}
             />
           )}
         </div>
