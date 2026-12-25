@@ -1,0 +1,341 @@
+/* VS Code Dark+ inspired theme with coral accents */
+:root {
+  --bg-chrome: #181818;
+  --bg-editor: #1e1e1e;
+  --bg-panel: #252526;
+  --bg-hover: #2a2d2e;
+  --border-subtle: #333333;
+  --border-strong: #454545;
+
+  --text-primary: #d4d4d4;
+  --text-muted: #9a9a9a;
+  --text-bright: #f3f3f3;
+
+  --accent-coral: #ff6b6b;
+  --accent-coral-hover: #ff8585;
+  --accent-coral-soft: rgba(255, 107, 107, 0.14);
+
+  --status-ok: #4ec9b0;
+  --status-warn: #dcdcaa;
+  --status-err: #f48771;
+
+  --font-ui: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-mono: 'Cascadia Code', 'Fira Code', Consolas, 'Courier New', monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--bg-editor);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Full-height VS Code shell: top bar, scrollable workspace, thin status bar */
+.app-shell {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Top Navigation Bar */
+.navbar {
+  height: 48px;
+  padding: 0 20px;
+  background-color: var(--bg-chrome);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+}
+
+.navbar-left {
+  display: flex;
+  align-items: center;
+  gap: 28px;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  text-decoration: none;
+  color: var(--text-bright);
+  font-weight: 600;
+  font-size: 0.95rem;
+  letter-spacing: 0.01em;
+}
+
+.brand-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  background-color: var(--accent-coral-soft);
+  border: 1px solid var(--accent-coral);
+  color: var(--accent-coral);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.nav-links {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.nav-link {
+  position: relative;
+  padding: 13px 12px;
+  color: var(--text-muted);
+  text-decoration: none;
+  font-size: 0.875rem;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.nav-link:hover {
+  color: var(--text-bright);
+  background-color: var(--bg-hover);
+}
+
+.nav-link.active {
+  color: var(--text-bright);
+}
+
+/* Coral bottom tab indicator matching VS Code active tabs */
+.nav-link.active::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background-color: var(--accent-coral);
+}
+
+.nav-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-panel);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background-color: var(--text-muted);
+}
+
+.status-dot.ok {
+  background-color: var(--status-ok);
+  box-shadow: 0 0 6px rgba(78, 201, 176, 0.55);
+}
+
+.status-dot.warn {
+  background-color: var(--status-warn);
+}
+
+.status-dot.err {
+  background-color: var(--status-err);
+}
+
+/* Main Workspace */
+.main-content {
+  flex: 1;
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 36px 24px;
+}
+
+/* Cards & Typography */
+.page-header {
+  margin-bottom: 24px;
+}
+
+.eyebrow {
+  display: inline-block;
+  margin-bottom: 8px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  background-color: var(--accent-coral-soft);
+  color: var(--accent-coral);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.page-title {
+  margin: 0 0 8px;
+  font-size: 1.75rem;
+  font-weight: 600;
+  color: var(--text-bright);
+}
+
+.page-subtitle {
+  margin: 0;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.panel {
+  background-color: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 20px 24px;
+  margin-bottom: 18px;
+}
+
+.panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.panel-title {
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: var(--text-bright);
+}
+
+.status-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 6px;
+  background-color: var(--bg-editor);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 0.95rem;
+}
+
+.status-banner.connected {
+  border-color: rgba(78, 201, 176, 0.45);
+  color: var(--status-ok);
+}
+
+.status-banner.error {
+  border-color: rgba(244, 135, 113, 0.5);
+  color: var(--status-err);
+}
+
+.meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.meta-item {
+  padding: 12px 14px;
+  border-radius: 6px;
+  background-color: var(--bg-editor);
+  border: 1px solid var(--border-subtle);
+}
+
+.meta-label {
+  display: block;
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.meta-value {
+  font-family: var(--font-mono);
+  font-size: 0.875rem;
+  color: var(--text-bright);
+  word-break: break-word;
+}
+
+.meta-value.warn {
+  color: var(--status-warn);
+}
+
+.meta-value.ok {
+  color: var(--status-ok);
+}
+
+.hint-box {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-left: 3px solid var(--accent-coral);
+  background-color: var(--bg-editor);
+  border-radius: 0 6px 6px 0;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.hint-box code {
+  font-family: var(--font-mono);
+  color: var(--accent-coral);
+}
+
+.btn {
+  padding: 7px 14px;
+  border-radius: 5px;
+  border: 1px solid var(--accent-coral);
+  background-color: var(--accent-coral-soft);
+  color: var(--accent-coral);
+  font-family: var(--font-ui);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.btn:hover:not(:disabled) {
+  background-color: var(--accent-coral);
+  color: #181818;
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* VS Code style bottom status bar */
+.status-bar {
+  height: 26px;
+  padding: 0 16px;
+  background-color: var(--bg-chrome);
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 0.73rem;
+  color: var(--text-muted);
+}
+
+.status-bar-accent {
+  color: var(--accent-coral);
+  font-weight: 600;
+}
