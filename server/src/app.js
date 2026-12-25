@@ -1,6 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import healthRoutes from './routes/healthRoutes.js';
+import problemRoutes from './routes/problemRoutes.js';
 
 // Keeping Express app setup separate from app.listen() (in index.js)
 // makes routes easy to test without starting a real network port.
@@ -18,6 +19,7 @@ app.use(express.json());
 
 // Mount API routes
 app.use('/api/health', healthRoutes);
+app.use('/api/problems', problemRoutes);
 
 // Catch-all 404 handler for unknown API routes
 app.use((req, res) => {

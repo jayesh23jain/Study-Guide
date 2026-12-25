@@ -1,6 +1,6 @@
 export default function PlaceholderPage({ phase, title, description }) {
   return (
-    <section>
+    <section className="page-container">
       <div className="page-header">
         <span className="eyebrow">{phase}</span>
         <h1 className="page-title">{title}</h1>

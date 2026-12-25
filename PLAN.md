@@ -23,7 +23,7 @@ From this the app:
 3. Checks types as you type, with a clear message ("target must be a whole number").
 4. Previews the value (array as boxes, matrix as grid).
 5. Calls the function itself, so the user writes only the function.
-6. Gets the expected output for custom input by running the reference solution (on the server for reviewed built-in problems, or in a browser Web Worker for imported/AI-written solutions — never run user or AI-written code on the server).
+6. Gets the expected output for custom input by running the reference solution in a browser Web Worker (never run user, AI-written, or reference solution code on the server).
 
 Types for version 1: int, string, boolean, int[], string[], int[][]. Add linked list and tree later.
 
@@ -32,8 +32,13 @@ Build: client and server folders, MongoDB connection, a health route, dark layou
 Done when: the page shows "server connected".
 
 ## Phase 1: Problems and code editor
-Build: Problem model (statement, functionName, params, constraints, tests, referenceSolution, bruteForceSolution, inputGenerator, anyOrder, source, verificationStatus, concepts, easierProblem), seed script with 5 problems plus 1 easier problem for each, problem list, Monaco editor.
-Done when: you can open a problem and type code.
+Build:
+- Unified Problem model shared by sample and user problems — same model, runner, and rules, differing only by `source: "sample" | "user"` (fields: `statement`, `functionName`, `params`, `constraints`, `tests`, `referenceSolution`, `bruteForceSolution`, `inputGenerator`, `anyOrder`, `source`, `verificationStatus`, `concepts`, `easierProblem`).
+- For user problems in Phase 1, AI-filled fields (`functionName`, `params`, `tests`, `referenceSolution`, `bruteForceSolution`, `inputGenerator`) are optional.
+- Seed script with 3 sample problems (one array, one string, one stack), each with 1 linked easier problem and fixed tests. Keep easier problems hidden from the main problem list until Phase 7 offers them.
+- "Add problem" form so users can add their own problems (the main feature).
+- Problem list and Monaco editor.
+Done when: you can view the 3 seeded samples, add your own problem via the form, open any problem, and type code.
 
 ## Phase 2: Test cases and running
 Build: the input system above, Web Worker runner, Run (custom input) and Submit (all tests), console output and errors.
@@ -41,17 +46,19 @@ Done when: a correct solution passes, a wrong one shows expected vs actual, and 
 
 ## Phase 2B: Import a question
 Requires: AI API key configured in `server/.env` (AI is called only from the server).
+Applies to: user problems (`source: "user"`) only — sample problems already ship with fixed tests and a linked easier problem.
 Build:
-- Paste any coding question as text.
-- Server-side AI extracts the function name, typed params, examples, and constraints.
-- Let the user add or edit constraints before saving.
-- Server-side AI writes a reference solution, a brute-force solution, and an input generator.
-- Run all three only in a browser Web Worker (never on the server).
+- Extend the Phase 1 "Add problem" form (do not create a second form).
+- Start the "Add problem" page with just a paste box, an image/PDF upload, and an "Auto-fill" button.
+- Server-side AI extracts and fills title, statement, difficulty, concepts, constraints, function name, typed params, return type, and examples (from pasted text, image, or PDF).
+- Keep all filled fields editable (including adding/editing constraints), and save nothing until the user presses Save.
+- Server-side AI writes a reference solution, a brute-force solution, an input generator, and a linked easier problem.
+- Run all generated code only in a browser Web Worker (never on the server).
 - Verify the reference solution against the extracted examples and 200 random generated inputs against the brute-force solution; mark the problem `"unverified"` on any mismatch.
+- Easier problems get their own tests, verified the same way; keep them hidden until Phase 7 offers them. If an easier problem is `"unverified"`, do not offer it and allow a retry. Never make an easier problem for an easier problem.
 - Generated tests must obey the constraints; reject custom input that breaks constraints; regenerate tests whenever constraints change.
 - Support `"any order"` answers (comparing outputs regardless of element order).
-- *(Later: image and PDF upload.)*
-Done when: pasting a question extracts its structure and constraints, verifies against examples + 200 random inputs in a Web Worker (or flags `"unverified"` on mismatch), rejects out-of-constraint custom input, and regenerates tests when constraints are edited.
+Done when: pasting text or uploading an image/PDF on the "Add problem" page and clicking "Auto-fill" populates all editable fields without saving until Save is pressed, generates verified tests (examples + 200 random inputs in a Web Worker, or flags `"unverified"` on mismatch) and a hidden verified easier problem (with retry if unverified), rejects out-of-constraint custom input, and regenerates tests when constraints are edited.
 
 ## Phase 3: Dry run tool
 Build: instrument the user's code with Babel to record line number and variables at each step (limit 500 steps). Player with next, back, slider, highlighted line, variable table and array pointers.
@@ -69,7 +76,7 @@ Build: server route with 3 levels: (1) which idea to think about, (2) the approa
 Done when: asking "just give me the answer" still returns only a hint.
 
 ## Phase 7: Easier question fallback
-Build: after all 3 hints and another failed submit, offer the linked easier problem. After solving it, show "Back to the original".
+Build: after all 3 hints and another failed submit, offer the linked easier problem (only if verified; if unverified, do not offer it and allow a retry). Keep easier problems hidden until offered here, and never make an easier problem for an easier problem. After solving it, show "Back to the original".
 
 ## Phase 8: Explanation after success
 Build: unlocked only when all tests pass. Show the idea, step-by-step algorithm, time and space complexity, and a dry run of one example in the Phase 3 player. Save it with the attempt.

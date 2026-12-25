@@ -4,7 +4,7 @@ export default function HomePage() {
   const { health, loading, error, checkHealth } = useOutletContext();
 
   return (
-    <section>
+    <section className="page-container">
       <div className="page-header">
         <span className="eyebrow">Phase 0 · Setup</span>
         <h1 className="page-title">Coding Practice Workspace</h1>
