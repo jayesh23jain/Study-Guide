@@ -94,3 +94,7 @@ Done when: two browser windows stay in sync and a refresh keeps the text.
 
 ## Phase 10: Polish and deploy
 Build: empty and error states, rate limit on the hint route, mobile layout for reading, deploy, README with screenshots.
+
+## Known issues
+1. A Level 1 hint can be cut off mid-sentence.
+2. Level 3 gaps can contain their own answers.

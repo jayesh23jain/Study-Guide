@@ -130,6 +130,12 @@ export default function ProblemDetailPage() {
   const [hintError, setHintError] = useState(null);
   const [lastFailedTest, setLastFailedTest] = useState(null);
 
+  // Phase 7 Easier question fallback state
+  const [easierOfferUnlocked, setEasierOfferUnlocked] = useState(false);
+  const [easierCreating, setEasierCreating] = useState(false);
+  const [easierProgress, setEasierProgress] = useState('');
+  const [easierError, setEasierError] = useState(null);
+
   // Phase 3 Dry Run state & dedicated full-viewport layout state
   const [dryRunMode, setDryRunMode] = useState(false);
   const [showStatementInDryRun, setShowStatementInDryRun] = useState(false);
@@ -319,48 +325,8 @@ export default function ProblemDetailPage() {
           }
         }
       }
-
-      // ---------- STAGE 3: Hidden easier warm-up problem (non-blocking) ----------
-      if (!current.isEasierProblem && current.easierProblemStatus !== 'verified') {
-        updateStage('stage3', {
-          status: 'running',
-          message: 'Creating hidden warm-up problem in background...',
-          durationMs: null,
-        });
-
-        try {
-          const s3 = await runStage3(current, {
-            onProgress: (msg) => updateStage('stage3', { message: msg }),
-          });
-          if (!isActive()) return;
-
-          current = s3.problem;
-          setProblem(current);
-
-          updateStage('stage3', {
-            status:
-              current.easierProblemStatus === 'verified' ? 'done' : 'warn',
-            durationMs: s3.durationMs,
-            message:
-              current.easierProblemStatus === 'verified'
-                ? 'Hidden warm-up ready (saved for Phase 7)'
-                : 'Hidden warm-up unverified (won’t be offered until verified)',
-          });
-        } catch (err) {
-          updateStage('stage3', {
-            status: 'error',
-            message: err.message || 'Stage 3 failed.',
-          });
-        }
-      } else {
-        updateStage('stage3', {
-          status: 'done',
-          durationMs: 0,
-          message: current.isEasierProblem
-            ? 'Not applicable for warm-up problems'
-            : 'Hidden warm-up already verified',
-        });
-      }
+      // Note (Phase 7): Stage 3 (warm-up problem) is no longer auto-run here.
+      // It is created on demand ONLY if missing when the user clicks "Try an easier one".
     },
     [applyProblemUpdate]
   );
@@ -371,6 +337,7 @@ export default function ProblemDetailPage() {
       passedTests,
       totalTests,
       examplesOnly = false,
+      easierOfferUnlocked: unlockEasier = false,
       codeValue = code,
       rawInputsValue = rawInputs,
       freeformValue = freeformArgsText,
@@ -399,6 +366,7 @@ export default function ProblemDetailPage() {
             freeformArgsText: freeformValue,
           },
           examplesOnly,
+          easierOfferUnlocked: unlockEasier || undefined,
         };
 
         // Include latest notes unless the user hasn't resolved a timestamp conflict yet
@@ -615,6 +583,10 @@ export default function ProblemDetailPage() {
     setHintFallbackNotice(null);
     setHintError(null);
     setLastFailedTest(null);
+    setEasierOfferUnlocked(false);
+    setEasierCreating(false);
+    setEasierProgress('');
+    setEasierError(null);
     attemptScopeRef.current = 'active';
 
     if (attemptIdFromQuery) {
@@ -749,8 +721,13 @@ export default function ProblemDetailPage() {
       setNotesSaveMessage('');
       setHints([]);
       setHintsUsed(0);
+      setHintFallbackNotice(null);
       setHintError(null);
       setLastFailedTest(null);
+      setEasierOfferUnlocked(false);
+      setEasierCreating(false);
+      setEasierProgress('');
+      setEasierError(null);
       loadedOwnerUserIdRef.current = incomingUserId;
       attemptScopeRef.current = attemptIdFromQuery || 'active';
 
@@ -792,6 +769,9 @@ export default function ProblemDetailPage() {
                 setRestoredFromHistory(Boolean(attemptIdFromQuery));
                 setHints(Array.isArray(found.hints) ? found.hints : []);
                 setHintsUsed(Number(found.hintsUsed) || 0);
+                setEasierOfferUnlocked(
+                  Boolean(!loaded.isEasierProblem && found.easierOfferUnlocked)
+                );
                 serverNotes = typeof found.notes === 'string' ? found.notes : '';
                 serverNotesUpdatedAt =
                   found.notesUpdatedAt || found.updatedAt || found.date || null;
@@ -888,26 +868,13 @@ export default function ProblemDetailPage() {
           (loaded.testsStale ||
             loaded.totalTests === 0 ||
             !loaded.referenceSolution);
-        const needsEasierOnly =
-          !canUpgradeWithoutAi &&
-          !needsFullAi &&
-          loaded.source === 'user' &&
-          !loaded.isEasierProblem &&
-          loaded.easierProblemStatus === 'none';
-
-        const triggerKey = `${loaded.slug}:${loaded.testsStale}:${loaded.totalTests}:${(loaded.seedTests || []).length}:${loaded.easierProblemStatus}`;
+        const triggerKey = `${loaded.slug}:${loaded.testsStale}:${loaded.totalTests}:${(loaded.seedTests || []).length}`;
         if (canUpgradeWithoutAi && autoTriggeredKeyRef.current !== triggerKey) {
           autoTriggeredKeyRef.current = triggerKey;
           runStagedPipeline(loaded, { fromStage: 2 });
         } else if (needsFullAi && autoTriggeredKeyRef.current !== triggerKey) {
           autoTriggeredKeyRef.current = triggerKey;
           runStagedPipeline(loaded, { fromStage: 1 });
-        } else if (
-          needsEasierOnly &&
-          autoTriggeredKeyRef.current !== triggerKey
-        ) {
-          autoTriggeredKeyRef.current = triggerKey;
-          runStagedPipeline(loaded, { fromStage: 3 });
         }
       } catch (err) {
         if (!cancelled) {
@@ -1476,6 +1443,14 @@ export default function ProblemDetailPage() {
     });
     setRunning(false);
 
+    // Phase 7: unlock "Try an easier one" on a non-easier problem after
+    // all 3 hints have been used AND another Submit fails.
+    const newlyUnlockedEasier =
+      !problem.isEasierProblem && !allPassed && hintsUsed >= 3;
+    if (newlyUnlockedEasier) {
+      setEasierOfferUnlocked(true);
+    }
+
     // Update the active attempt with Submit results (server enforces:
     // examples-only never saved as "passed", and "passed" stays sticky once reached).
     if (user) {
@@ -1484,7 +1459,77 @@ export default function ProblemDetailPage() {
         passedTests: passedCount,
         totalTests: cases.length,
         examplesOnly,
+        easierOfferUnlocked: newlyUnlockedEasier || easierOfferUnlocked,
       });
+    }
+  }
+
+  /**
+   * Phase 7: Opens the saved verified warm-up problem, or creates & verifies one
+   * on demand if missing (for user problems).
+   * - Never opens an unverified warm-up.
+   * - Saves current code on the original problem first so returning restores it.
+   * - On failure (AI limit, busy, error, or unverified), shows the reason + Retry
+   *   and keeps the user on their original problem with their code untouched.
+   */
+  async function handleTryEasier() {
+    if (!problem || problem.isEasierProblem || easierCreating) return;
+
+    // Save current editor code before leaving (or before creating warm-up)
+    if (user) {
+      await persistAttempt({
+        codeValue: code,
+        easierOfferUnlocked: true,
+      });
+    }
+
+    // 1. Saved verified warm-up already exists -> navigate immediately (0 AI calls)
+    if (problem.easierProblemStatus === 'verified' && problem.easierProblemSlug) {
+      navigate(
+        `/problems/${encodeURIComponent(problem.easierProblemSlug)}?from=${encodeURIComponent(problem.slug)}`
+      );
+      return;
+    }
+
+    // Samples only use their seeded verified warm-up
+    if (problem.source !== 'user') {
+      setEasierError(
+        'No verified warm-up problem is available for this sample problem.'
+      );
+      return;
+    }
+
+    // 2. Missing or previously unverified -> create & verify on demand in Web Worker
+    setEasierCreating(true);
+    setEasierError(null);
+    setEasierProgress('Creating warm-up problem...');
+
+    try {
+      const s3 = await runStage3(problem, {
+        onProgress: (msg) => setEasierProgress(msg),
+      });
+      const fresh = s3.problem;
+      // Update problem metadata WITHOUT resetting the user's editor code
+      setProblem(fresh);
+
+      if (fresh.easierProblemStatus === 'verified' && fresh.easierProblemSlug) {
+        navigate(
+          `/problems/${encodeURIComponent(fresh.easierProblemSlug)}?from=${encodeURIComponent(fresh.slug)}`
+        );
+        return;
+      }
+
+      setEasierError(
+        fresh.easierProblemNote ||
+          'The generated warm-up could not be verified in the browser Web Worker, so it will not be offered.'
+      );
+    } catch (err) {
+      setEasierError(
+        err.message || 'Could not create a warm-up problem right now.'
+      );
+    } finally {
+      setEasierCreating(false);
+      setEasierProgress('');
     }
   }
 
@@ -1749,16 +1794,44 @@ export default function ProblemDetailPage() {
     );
   }
 
+  const fromProblemSlug = searchParams.get('from');
+  const parentProblemSlug = problem.isEasierProblem
+    ? problem.parentProblemSlug || fromProblemSlug || null
+    : null;
+  const parentProblemTitle = problem.isEasierProblem
+    ? problem.parentProblemTitle || null
+    : null;
+  const warmupSolved =
+    problem.isEasierProblem &&
+    (Boolean(submitResult?.allPassed) || activeAttempt?.status === 'passed');
+  const mainProblemSolved =
+    !problem.isEasierProblem &&
+    (Boolean(submitResult?.allPassed) || activeAttempt?.status === 'passed');
+  const showEasierOffer =
+    !problem.isEasierProblem &&
+    easierOfferUnlocked &&
+    !mainProblemSolved &&
+    (problem.easierProblemStatus === 'verified' || problem.source === 'user');
+
   return (
     <div className="workspace-split">
       {/* Left Pane: Problem Description & Staged Test Generation Status */}
       <aside className="problem-pane">
         <div className="problem-pane-top">
-          <Link to="/problems" className="back-link">
-            &larr; All Problems
-          </Link>
+          {problem.isEasierProblem && parentProblemSlug ? (
+            <Link
+              to={`/problems/${encodeURIComponent(parentProblemSlug)}`}
+              className="btn-secondary back-to-problem-btn"
+            >
+              &larr; Back to your problem
+            </Link>
+          ) : (
+            <Link to="/problems" className="back-link">
+              &larr; All Problems
+            </Link>
+          )}
 
-          {problem.source === 'user' && (
+          {problem.source === 'user' && !problem.isEasierProblem && (
             <div className="problem-pane-actions">
               <Link
                 to={`/problems/${problem.slug}/edit`}
@@ -1778,6 +1851,33 @@ export default function ProblemDetailPage() {
           )}
         </div>
 
+        {/* Phase 7: Warm-up context / solved banner (always offers Back to your problem) */}
+        {problem.isEasierProblem && parentProblemSlug && (
+          <div
+            className={`warmup-return-banner ${warmupSolved ? 'solved' : ''}`}
+            role="status"
+          >
+            <div className="warmup-return-body">
+              <strong className="warmup-return-title">
+                {warmupSolved
+                  ? 'Warm-up solved!'
+                  : `Warm-up for ${parentProblemTitle || 'your problem'}`}
+              </strong>
+              <span className="muted-inline">
+                {warmupSolved
+                  ? `Ready to finish ${parentProblemTitle || 'your original problem'}? Your saved code is waiting there.`
+                  : 'Practice the core idea here, or head back anytime — your code on the original problem stays saved.'}
+              </span>
+            </div>
+            <Link
+              to={`/problems/${encodeURIComponent(parentProblemSlug)}`}
+              className={warmupSolved ? 'btn' : 'btn-secondary'}
+            >
+              Back to your problem
+            </Link>
+          </div>
+        )}
+
         <div className="problem-header">
           <h1 className="problem-detail-title">{problem.title}</h1>
           <div className="badge-row">
@@ -1786,9 +1886,13 @@ export default function ProblemDetailPage() {
             >
               {problem.difficulty}
             </span>
-            <span className={`badge badge-source-${problem.source}`}>
-              {problem.source === 'user' ? 'My Problem' : 'Sample'}
-            </span>
+            {problem.isEasierProblem ? (
+              <span className="badge badge-size">Warm-up</span>
+            ) : (
+              <span className={`badge badge-source-${problem.source}`}>
+                {problem.source === 'user' ? 'My Problem' : 'Sample'}
+              </span>
+            )}
             {problem.verificationStatus === 'verified' ? (
               <span className="badge badge-diff-easy">verified</span>
             ) : (
@@ -1799,6 +1903,74 @@ export default function ProblemDetailPage() {
             )}
           </div>
         </div>
+
+        {/* Phase 7: Offer "Try an easier one" after all 3 hints + another failed Submit */}
+        {showEasierOffer && (
+          <div className="easier-offer-banner" role="region" aria-label="Warm-up suggestion">
+            <div className="easier-offer-top">
+              <div className="easier-offer-copy">
+                <strong className="easier-offer-title">
+                  {problem.easierProblemStatus === 'unverified'
+                    ? 'Warm-up could not be verified'
+                    : 'Stuck after all 3 hints?'}
+                </strong>
+                <p className="easier-offer-text">
+                  {problem.easierProblemStatus === 'verified'
+                    ? `Try a quick verified warm-up${problem.easierProblemTitle ? ` (${problem.easierProblemTitle})` : ''} first. Your code here will stay saved.`
+                    : problem.easierProblemStatus === 'unverified'
+                      ? 'An unverified warm-up is never offered. Retry to generate and verify a new one — your code here stays untouched.'
+                      : 'Generate and verify a quick warm-up problem to build momentum. Your code here stays saved.'}
+                </p>
+              </div>
+
+              {problem.easierProblemStatus === 'verified' ? (
+                <button
+                  type="button"
+                  className="btn easier-offer-btn"
+                  disabled={easierCreating}
+                  onClick={handleTryEasier}
+                >
+                  Try an easier one
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn easier-offer-btn"
+                  disabled={easierCreating}
+                  onClick={handleTryEasier}
+                >
+                  {easierCreating
+                    ? 'Creating warm-up...'
+                    : problem.easierProblemStatus === 'unverified' || easierError
+                      ? 'Retry'
+                      : 'Try an easier one'}
+                </button>
+              )}
+            </div>
+
+            {easierCreating && (
+              <div className="status-banner" style={{ marginTop: 8 }}>
+                <span className="status-dot warn pulse-dot" />
+                <span>
+                  {easierProgress ||
+                    'Creating and verifying warm-up in browser Web Worker...'}
+                </span>
+              </div>
+            )}
+
+            {!easierCreating &&
+              (easierError ||
+                (problem.easierProblemStatus === 'unverified' &&
+                  problem.easierProblemNote)) && (
+                <div className="status-banner error" role="alert" style={{ marginTop: 8 }}>
+                  <span className="status-dot err" />
+                  <span>
+                    {easierError || problem.easierProblemNote}
+                  </span>
+                </div>
+              )}
+          </div>
+        )}
 
         {/* Phase 4: Active / Restored Attempt Status + Start Fresh */}
         {user && (activeAttempt || attemptNotice) && (
@@ -1894,12 +2066,6 @@ export default function ProblemDetailPage() {
                 num: 2,
                 label: 'Stage 2 · Reference & 200 Tests',
                 state: stages.stage2,
-              },
-              {
-                key: 'stage3',
-                num: 3,
-                label: 'Stage 3 · Hidden Warm-up',
-                state: stages.stage3,
               },
             ].map(({ key, num, label, state }) => (
               <div key={key} className="stage-row">

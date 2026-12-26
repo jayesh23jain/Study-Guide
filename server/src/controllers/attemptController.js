@@ -37,6 +37,7 @@ export async function saveAttempt(req, res, next) {
       dryRunInput,
       notes,
       hintsUsed,
+      easierOfferUnlocked,
       explanationViewed,
       examplesOnly = false,
     } = req.body || {};
@@ -91,6 +92,17 @@ export async function saveAttempt(req, res, next) {
       finalStatus = requestedStatus;
     }
 
+    // Phase 7 rule: easierOfferUnlocked may only become true on a non-easier problem
+    // after all 3 hints have been used (sticky until Start Fresh).
+    const effectiveHintsUsed = Math.max(
+      attempt?.hintsUsed || 0,
+      typeof hintsUsed === 'number' && hintsUsed >= 0 ? hintsUsed : 0
+    );
+    const shouldUnlockEasier =
+      !problem.isEasierProblem &&
+      effectiveHintsUsed >= 3 &&
+      (Boolean(attempt?.easierOfferUnlocked) || Boolean(easierOfferUnlocked));
+
     if (!attempt) {
       const hasNotesText = typeof notes === 'string' && notes.length > 0;
       attempt = await Attempt.create({
@@ -105,6 +117,7 @@ export async function saveAttempt(req, res, next) {
         notesUpdatedAt: hasNotesText ? new Date() : null,
         hintsUsed:
           typeof hintsUsed === 'number' && hintsUsed >= 0 ? hintsUsed : 0,
+        easierOfferUnlocked: shouldUnlockEasier,
         explanationViewed: Boolean(explanationViewed),
         isActive: true,
         date: new Date(),
@@ -124,6 +137,9 @@ export async function saveAttempt(req, res, next) {
       }
       if (typeof hintsUsed === 'number' && hintsUsed >= 0) {
         attempt.hintsUsed = Math.max(attempt.hintsUsed || 0, hintsUsed);
+      }
+      if (shouldUnlockEasier) {
+        attempt.easierOfferUnlocked = true;
       }
       if (explanationViewed === true) {
         attempt.explanationViewed = true;
@@ -172,6 +188,8 @@ export async function startFreshAttempt(req, res, next) {
       totalTests: 0,
       notes: '',
       hintsUsed: 0,
+      hints: [],
+      easierOfferUnlocked: false,
       dryRunInput: null,
       explanationViewed: false,
       isActive: true,

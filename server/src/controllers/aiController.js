@@ -432,6 +432,11 @@ export async function generateStage3Easier(req, res, next) {
 
   try {
     const problem = req.body?.problem;
+    if (problem?.isEasierProblem) {
+      const err = new Error('Cannot create an easier problem for an easier problem.');
+      err.status = 400;
+      return responder.sendError(err, next);
+    }
     if (!problem?.title || !problem?.statement) {
       return res.status(400).json({
         error: 'Problem title and statement are required for Stage 3.',

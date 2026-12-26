@@ -2389,6 +2389,90 @@ body,
   font-size: 0.74rem;
 }
 
+/* ================================
+   Phase 7: Easier Question Fallback
+   ================================ */
+
+.easier-offer-banner {
+  margin-bottom: 16px;
+  padding: 12px 14px;
+  border-radius: 6px;
+  background-color: var(--bg-panel);
+  border: 1px solid rgba(255, 107, 107, 0.45);
+  border-left: 3px solid var(--accent-coral);
+}
+
+.easier-offer-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.easier-offer-copy {
+  flex: 1;
+  min-width: 200px;
+}
+
+.easier-offer-title {
+  display: block;
+  font-size: 0.88rem;
+  color: var(--text-bright);
+  margin-bottom: 3px;
+}
+
+.easier-offer-text {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.easier-offer-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.warmup-return-banner {
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border-radius: 6px;
+  background-color: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--accent-coral);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.warmup-return-banner.solved {
+  background-color: rgba(115, 201, 145, 0.1);
+  border-color: rgba(115, 201, 145, 0.45);
+  border-left-color: var(--status-ok);
+}
+
+.warmup-return-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 180px;
+}
+
+.warmup-return-title {
+  font-size: 0.86rem;
+  color: var(--text-bright);
+}
+
+.back-to-problem-btn {
+  padding: 5px 10px;
+  font-size: 0.8rem;
+  text-decoration: none;
+}
+
 @media (max-width: 860px) {
   .workspace-split {
     grid-template-columns: 1fr;

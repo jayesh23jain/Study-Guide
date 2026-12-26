@@ -277,7 +277,7 @@ export async function getProblemBySlug(req, res, next) {
   try {
     const slug = req.params.slug.toLowerCase().trim();
     const problem = await Problem.findOne({ slug })
-      .populate('easierProblem', 'verificationStatus verificationNote')
+      .populate('easierProblem', 'slug title verificationStatus verificationNote')
       .lean();
 
     if (!problem) {
@@ -291,12 +291,39 @@ export async function getProblemBySlug(req, res, next) {
       return res.status(404).json({ error: `Problem "${slug}" not found.` });
     }
 
+    // Hard rule (Phase 7): Never offer or open an unverified hidden easier problem
+    if (problem.isEasierProblem && problem.verificationStatus !== 'verified') {
+      return res.status(404).json({
+        error: 'This warm-up problem is unverified and cannot be opened.',
+      });
+    }
+
     const allTests = problem.tests || [];
     const seedTests = problem.seedTests || [];
     const examples = allTests.filter((t) => t.isExample);
-    const easierProblemStatus = problem.easierProblem
-      ? problem.easierProblem.verificationStatus
-      : 'none';
+    const easierProblemStatus =
+      !problem.isEasierProblem && problem.easierProblem
+        ? problem.easierProblem.verificationStatus
+        : 'none';
+    const easierVerified = easierProblemStatus === 'verified';
+
+    // When viewing an easier warm-up, look up its parent problem so
+    // "Back to your problem" works reliably even after a page refresh.
+    let parentProblemSlug = null;
+    let parentProblemTitle = null;
+    if (problem.isEasierProblem) {
+      const parentFilter = { easierProblem: problem._id };
+      if (problem.source === 'user' && req.user?._id) {
+        parentFilter.owner = req.user._id;
+      }
+      const parent = await Problem.findOne(parentFilter)
+        .select('slug title')
+        .lean();
+      if (parent) {
+        parentProblemSlug = parent.slug;
+        parentProblemTitle = parent.title;
+      }
+    }
 
     res.json({
       problem: {
@@ -327,6 +354,10 @@ export async function getProblemBySlug(req, res, next) {
         testsStale: Boolean(problem.testsStale),
         easierProblemStatus,
         easierProblemNote: problem.easierProblem?.verificationNote || '',
+        easierProblemSlug: easierVerified ? problem.easierProblem.slug : null,
+        easierProblemTitle: easierVerified ? problem.easierProblem.title : null,
+        parentProblemSlug,
+        parentProblemTitle,
         concepts: problem.concepts,
         isEasierProblem: problem.isEasierProblem,
         createdAt: problem.createdAt,
@@ -618,6 +649,12 @@ export async function saveGeneratedTests(req, res, next) {
           constraints: normalizeConstraints(easierPayload.constraints),
           starterCode: buildDefaultStarterCode(epFn, epParams),
           tests: normalizeTests(easierPayload.tests),
+          seedTests: normalizeSeedTests(easierPayload.seedTests),
+          tierWarnings: Array.isArray(easierPayload.tierWarnings)
+            ? easierPayload.tierWarnings
+                .map((w) => String(w || '').trim())
+                .filter(Boolean)
+            : [],
           referenceSolution: String(easierPayload.referenceSolution || ''),
           bruteForceSolution: String(easierPayload.bruteForceSolution || ''),
           inputGenerator: String(easierPayload.inputGenerator || ''),

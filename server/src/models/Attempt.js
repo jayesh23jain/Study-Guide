@@ -77,6 +77,12 @@ const attemptSchema = new mongoose.Schema(
       ],
       default: [],
     },
+    // Phase 7: unlocked on a non-easier problem after all 3 hints AND another failed Submit.
+    // Reset to false on "Start Fresh".
+    easierOfferUnlocked: {
+      type: Boolean,
+      default: false,
+    },
     // Saved Test Input / Dry Run input snapshot ({ rawInputs, freeformArgsText })
     dryRunInput: {
       type: mongoose.Schema.Types.Mixed,

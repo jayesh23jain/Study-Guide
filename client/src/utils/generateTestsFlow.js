@@ -267,7 +267,7 @@ export async function runStage3(problem, { onProgress } = {}) {
     };
   }
 
-  onProgress?.('Creating hidden warm-up problem in background...');
+  onProgress?.('Creating warm-up problem...');
   const data = await postAiWithProgress(
     '/api/ai/stage3-easier',
     {
@@ -275,6 +275,7 @@ export async function runStage3(problem, { onProgress } = {}) {
         title: problem.title,
         statement: problem.statement,
         concepts: problem.concepts || [],
+        isEasierProblem: Boolean(problem.isEasierProblem),
       },
     },
     { onProgress }
@@ -282,7 +283,7 @@ export async function runStage3(problem, { onProgress } = {}) {
 
   const ep = data.easierProblem;
 
-  onProgress?.('Verifying hidden warm-up problem in browser Web Worker...');
+  onProgress?.('Verifying warm-up problem in browser Web Worker...');
   const verification = await verifyBundleInWorker({
     functionName: ep.functionName,
     params: ep.params || [],
@@ -294,7 +295,7 @@ export async function runStage3(problem, { onProgress } = {}) {
     inputGenerator: ep.inputGenerator,
   });
 
-  onProgress?.('Saving hidden warm-up problem...');
+  onProgress?.('Saving warm-up problem...');
   const saveRes = await authFetch(
     `/api/problems/${encodeURIComponent(problem.slug)}/generated-tests`,
     {
@@ -306,6 +307,8 @@ export async function runStage3(problem, { onProgress } = {}) {
           ...ep,
           tests:
             verification.tests.length > 0 ? verification.tests : ep.examples || [],
+          seedTests: verification.seedTests || [],
+          tierWarnings: verification.tierWarnings || [],
           verificationStatus: verification.verificationStatus,
           verificationNote: verification.verificationNote,
         },
