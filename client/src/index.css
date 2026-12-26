@@ -2579,6 +2579,144 @@ body,
   color: var(--text-bright);
 }
 
+/* ================================
+   Phase 9: Study Together (Socket.IO + Yjs)
+   ================================ */
+
+.study-room-shell {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 48px - 24px);
+  overflow: hidden;
+}
+
+.study-room-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  background-color: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.study-topbar-left,
+.study-topbar-center,
+.study-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.study-room-title {
+  font-weight: 600;
+  font-size: 0.9rem;
+  color: var(--text-bright);
+}
+
+.participant-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-editor);
+  font-size: 0.76rem;
+  color: var(--text-bright);
+}
+
+.participant-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.study-status-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 14px;
+  background-color: var(--bg-editor);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.partner-run-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 4px;
+  font-size: 0.76rem;
+  background-color: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-bright);
+}
+
+.partner-run-passed {
+  border-color: rgba(115, 201, 145, 0.5);
+  color: var(--status-ok);
+}
+
+.partner-run-failed,
+.partner-run-error,
+.partner-run-timeout {
+  border-color: rgba(244, 135, 113, 0.5);
+  color: var(--status-err);
+}
+
+.study-workspace-split {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+}
+
+.shared-notepad-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  background-color: var(--bg-panel);
+  border-bottom: 1px solid var(--border-strong);
+}
+
+.shared-notepad-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.shared-notepad-title-group,
+.shared-notepad-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.shared-notepad-title {
+  font-size: 0.84rem;
+  color: var(--accent-coral);
+}
+
+.shared-notepad-textarea {
+  min-height: 110px;
+  max-height: 220px;
+  resize: vertical;
+  font-family: var(--font-sans);
+  font-size: 0.86rem;
+  line-height: 1.5;
+}
+
+.history-shared-notepad-box {
+  border-left-color: #4fc1ff;
+}
+
 @media (max-width: 860px) {
   .workspace-split {
     grid-template-columns: 1fr;

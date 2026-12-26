@@ -1,0 +1,642 @@
+import { Server } from 'socket.io';
+import jwt from 'jsonwebtoken';
+import * as Y from 'yjs';
+import User from '../models/User.js';
+import StudyRoom from '../models/StudyRoom.js';
+import Attempt from '../models/Attempt.js';
+
+const HOST_COLOR = '#ff6b6b';
+const GUEST_COLOR = '#4fc1ff';
+const SAVE_DEBOUNCE_MS = 800;
+
+// In-memory active room map: roomCode -> {
+//   roomId, problemId, hostId, guestId, hostName, guestName,
+//   ydoc, clients: Map<socketId, { socket, userId, name, role, color, awarenessClientId }>,
+//   notepadOpen, lastRunStatus, saveTimer
+// }
+const activeRooms = new Map();
+let ioInstance = null;
+
+function toUint8Array(data) {
+  if (!data) return null;
+  if (data instanceof Uint8Array) return data;
+  if (Buffer.isBuffer(data)) return new Uint8Array(data);
+  if (Array.isArray(data)) return new Uint8Array(data);
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  return null;
+}
+
+/**
+ * Saves the room's shared notepad & shared code snapshot to BOTH participants'
+ * History as dedicated study-session Attempt entries (isActive: false).
+ * Hard rule: NEVER modifies either user's solo active attempt or marks a solo
+ * attempt as "passed" from the study room.
+ */
+export async function syncRoomHistoryForParticipants(roomDoc, { codeText, notepadText }) {
+  const cleanNotepad = String(notepadText || '');
+  const cleanCode = String(codeText || '');
+
+  // Avoid cluttering History until at least one person writes in the shared notepad
+  if (!cleanNotepad.trim()) return;
+
+  const hostUser = roomDoc.host?.name
+    ? roomDoc.host
+    : await User.findById(roomDoc.host).select('name').lean();
+  const guestUser = roomDoc.guest
+    ? roomDoc.guest?.name
+      ? roomDoc.guest
+      : await User.findById(roomDoc.guest).select('name').lean()
+    : null;
+
+  const participants = [];
+  if (hostUser) {
+    participants.push({
+      userId: hostUser._id,
+      partnerName: guestUser?.name || '',
+    });
+  }
+  if (guestUser) {
+    participants.push({
+      userId: guestUser._id,
+      partnerName: hostUser?.name || '',
+    });
+  }
+
+  const now = new Date();
+  for (const p of participants) {
+    await Attempt.findOneAndUpdate(
+      {
+        user: p.userId,
+        studyRoomCode: roomDoc.roomCode,
+      },
+      {
+        $set: {
+          problem: roomDoc.problem?._id || roomDoc.problem,
+          code: cleanCode,
+          sharedNotepad: cleanNotepad,
+          studyPartnerName: p.partnerName,
+          date: now,
+        },
+        $setOnInsert: {
+          user: p.userId,
+          studyRoomCode: roomDoc.roomCode,
+          status: 'in_progress',
+          isActive: false,
+          notes: '',
+          hintsUsed: 0,
+        },
+      },
+      { upsert: true, new: true }
+    );
+  }
+}
+
+async function persistActiveRoom(roomCode) {
+  const entry = activeRooms.get(roomCode);
+  if (!entry) return;
+
+  if (entry.saveTimer) {
+    clearTimeout(entry.saveTimer);
+    entry.saveTimer = null;
+  }
+
+  const stateBuffer = Buffer.from(Y.encodeStateAsUpdate(entry.ydoc));
+  const codeText = entry.ydoc.getText('code').toString();
+  const notepadText = entry.ydoc.getText('notepad').toString();
+
+  const updated = await StudyRoom.findOneAndUpdate(
+    { _id: entry.roomId },
+    {
+      $set: {
+        yjsState: stateBuffer,
+        codeText,
+        notepadText,
+        lastSyncedAt: new Date(),
+      },
+    },
+    { new: true }
+  )
+    .populate('host', 'name')
+    .populate('guest', 'name')
+    .lean();
+
+  if (updated) {
+    await syncRoomHistoryForParticipants(updated, { codeText, notepadText });
+    if (ioInstance) {
+      ioInstance.to(roomCode).emit('room:saved', {
+        savedAt: new Date().toISOString(),
+        hasNotepad: Boolean(notepadText.trim()),
+      });
+    }
+  }
+}
+
+function scheduleRoomPersist(roomCode) {
+  const entry = activeRooms.get(roomCode);
+  if (!entry) return;
+
+  if (entry.saveTimer) {
+    clearTimeout(entry.saveTimer);
+  }
+  entry.saveTimer = setTimeout(() => {
+    persistActiveRoom(roomCode).catch((err) => {
+      console.error(`[StudyRoom] Failed to persist room ${roomCode}:`, err.message);
+    });
+  }, SAVE_DEBOUNCE_MS);
+}
+
+export async function flushRoomToDb(roomCode) {
+  await persistActiveRoom(roomCode);
+}
+
+function buildParticipantsList(entry) {
+  const seen = new Map();
+  for (const client of entry.clients.values()) {
+    seen.set(client.userId, {
+      userId: client.userId,
+      name: client.name,
+      role: client.role,
+      color: client.color,
+    });
+  }
+  return Array.from(seen.values());
+}
+
+async function getOrLoadActiveRoom(roomDoc) {
+  let entry = activeRooms.get(roomDoc.roomCode);
+  if (entry) {
+    entry.hostId = String(roomDoc.host._id || roomDoc.host);
+    entry.guestId = roomDoc.guest ? String(roomDoc.guest._id || roomDoc.guest) : null;
+    entry.hostName = roomDoc.host?.name || entry.hostName || 'Host';
+    entry.guestName = roomDoc.guest?.name || entry.guestName || '';
+    return entry;
+  }
+
+  const ydoc = new Y.Doc();
+  if (roomDoc.yjsState && roomDoc.yjsState.length > 0) {
+    Y.applyUpdate(ydoc, new Uint8Array(roomDoc.yjsState));
+  } else {
+    const starter = roomDoc.codeText || roomDoc.problem?.starterCode || '';
+    if (starter) {
+      ydoc.getText('code').insert(0, starter);
+    }
+    if (roomDoc.notepadText) {
+      ydoc.getText('notepad').insert(0, roomDoc.notepadText);
+    }
+  }
+
+  entry = {
+    roomId: roomDoc._id,
+    problemId: roomDoc.problem?._id || roomDoc.problem,
+    hostId: String(roomDoc.host._id || roomDoc.host),
+    guestId: roomDoc.guest ? String(roomDoc.guest._id || roomDoc.guest) : null,
+    hostName: roomDoc.host?.name || 'Host',
+    guestName: roomDoc.guest?.name || '',
+    ydoc,
+    clients: new Map(),
+    notepadOpen: false,
+    lastRunStatus: null,
+    saveTimer: null,
+  };
+  activeRooms.set(roomDoc.roomCode, entry);
+  return entry;
+}
+
+/**
+ * Immediately revokes a removed guest's live socket access to the room.
+ */
+export function kickGuestFromRoom(roomCode, guestUserId, reason = 'You were removed from this study room by the host.') {
+  const entry = activeRooms.get(roomCode);
+  if (!entry) return;
+
+  const targetId = String(guestUserId);
+  entry.guestId = null;
+  entry.guestName = '';
+
+  const removedAwarenessIds = [];
+  for (const [socketId, client] of Array.from(entry.clients.entries())) {
+    if (client.userId === targetId) {
+      if (client.awarenessClientId != null) {
+        removedAwarenessIds.push(client.awarenessClientId);
+      }
+      client.socket.emit('room:kicked', { roomCode, reason });
+      client.socket.leave(roomCode);
+      client.socket.data.roomCode = null;
+      entry.clients.delete(socketId);
+    }
+  }
+
+  if (ioInstance) {
+    if (removedAwarenessIds.length > 0) {
+      ioInstance.to(roomCode).emit('awareness:remove', {
+        clientIds: removedAwarenessIds,
+      });
+    }
+    ioInstance.to(roomCode).emit('room:presence', {
+      participants: buildParticipantsList(entry),
+      guest: null,
+    });
+  }
+}
+
+/**
+ * Migrates an active in-memory room when the host rotates to a brand-new room link.
+ */
+export async function migrateActiveRoomCode(oldCode, newCode) {
+  const entry = activeRooms.get(oldCode);
+  if (!entry) return;
+
+  await persistActiveRoom(oldCode);
+  activeRooms.delete(oldCode);
+  activeRooms.set(newCode, entry);
+
+  for (const client of entry.clients.values()) {
+    client.socket.leave(oldCode);
+    client.socket.join(newCode);
+    client.socket.data.roomCode = newCode;
+    client.socket.emit('room:link-rotated', { roomCode: newCode });
+  }
+}
+
+/**
+ * Immediately closes an active room when deleted by the host:
+ * cancels any pending debounced save, notifies connected participants,
+ * removes them from the room, and destroys the in-memory Y.Doc.
+ */
+export function closeAndDeleteActiveRoom(
+  roomCode,
+  reason = 'This study room was deleted by the host.'
+) {
+  const entry = activeRooms.get(roomCode);
+  if (!entry) return;
+
+  if (entry.saveTimer) {
+    clearTimeout(entry.saveTimer);
+    entry.saveTimer = null;
+  }
+
+  for (const client of entry.clients.values()) {
+    if (client.role !== 'host') {
+      client.socket.emit('room:deleted', { roomCode, reason });
+    }
+    client.socket.leave(roomCode);
+    client.socket.data.roomCode = null;
+  }
+
+  entry.clients.clear();
+  entry.ydoc.destroy();
+  activeRooms.delete(roomCode);
+}
+
+export function clearActiveRoomsForTests() {
+  for (const entry of activeRooms.values()) {
+    if (entry.saveTimer) clearTimeout(entry.saveTimer);
+    entry.ydoc.destroy();
+  }
+  activeRooms.clear();
+}
+
+/**
+ * Attaches Socket.IO to the HTTP server with JWT authentication and Yjs sync.
+ */
+export function attachStudySocket(httpServer) {
+  const io = new Server(httpServer, {
+    cors: {
+      origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173',
+      credentials: true,
+    },
+  });
+  ioInstance = io;
+
+  // Authenticate every Socket.IO connection with the same JWT secret as REST routes
+  io.use(async (socket, next) => {
+    try {
+      const token =
+        socket.handshake.auth?.token ||
+        (socket.handshake.headers?.authorization?.startsWith('Bearer ')
+          ? socket.handshake.headers.authorization.slice(7).trim()
+          : '');
+
+      if (!token) {
+        return next(new Error('Authentication required to join a study room.'));
+      }
+
+      const secret = process.env.JWT_SECRET;
+      if (!secret) {
+        return next(new Error('JWT_SECRET is not configured on the server.'));
+      }
+
+      const decoded = jwt.verify(token, secret);
+      const user = await User.findById(decoded.sub).select('_id name email').lean();
+      if (!user) {
+        return next(new Error('Invalid session. Please log in again.'));
+      }
+
+      socket.data.user = {
+        _id: String(user._id),
+        name: user.name,
+      };
+      next();
+    } catch {
+      next(new Error('Session expired or invalid token. Please log in again.'));
+    }
+  });
+
+  io.on('connection', (socket) => {
+    const user = socket.data.user;
+
+    async function leaveCurrentRoom() {
+      const code = socket.data.roomCode;
+      if (!code) return;
+      socket.leave(code);
+      socket.data.roomCode = null;
+
+      const entry = activeRooms.get(code);
+      if (!entry) return;
+
+      const existing = entry.clients.get(socket.id);
+      entry.clients.delete(socket.id);
+
+      if (existing?.awarenessClientId != null) {
+        socket.to(code).emit('awareness:remove', {
+          clientIds: [existing.awarenessClientId],
+        });
+      }
+
+      io.to(code).emit('room:presence', {
+        participants: buildParticipantsList(entry),
+      });
+
+      // Flush latest Yjs state & shared notepad to MongoDB immediately
+      await persistActiveRoom(code).catch((err) => {
+        console.error(`[StudyRoom] Flush on disconnect failed for ${code}:`, err.message);
+      });
+
+      // Free memory once both people leave; reloaded from MongoDB on refresh/reconnect
+      if (entry.clients.size === 0) {
+        if (entry.saveTimer) clearTimeout(entry.saveTimer);
+        entry.ydoc.destroy();
+        activeRooms.delete(code);
+      }
+    }
+
+    /**
+     * Join or reconnect to a study room using two-way Yjs state-vector sync:
+     * 1. Client sends its local Yjs stateVector (empty on first load; populated on reconnect).
+     * 2. Server sends ONLY the diff the client is missing + serverStateVector.
+     * 3. Client merges server diff into its local Y.Doc and sends back any offline edits
+     *    the server is missing via `yjs:update` — never overwriting either side's text.
+     */
+    socket.on('room:join', async ({ roomCode, stateVector } = {}, ack) => {
+      try {
+        const cleanCode = String(roomCode || '').trim();
+        if (!cleanCode) {
+          const err = { error: 'roomCode is required.' };
+          ack?.(err);
+          socket.emit('room:error', err);
+          return;
+        }
+
+        if (socket.data.roomCode && socket.data.roomCode !== cleanCode) {
+          await leaveCurrentRoom();
+        }
+
+        let roomDoc = await StudyRoom.findOne({ roomCode: cleanCode })
+          .populate('problem', 'starterCode')
+          .populate('host', 'name')
+          .populate('guest', 'name');
+
+        if (!roomDoc) {
+          const err = { error: 'This link is no longer valid.' };
+          ack?.(err);
+          socket.emit('room:error', err);
+          return;
+        }
+
+        const isRevoked = (roomDoc.revokedUsers || []).some(
+          (id) => String(id) === user._id
+        );
+        if (isRevoked) {
+          const err = {
+            error: 'You were removed from this study room by the host.',
+            code: 'ROOM_REVOKED',
+          };
+          ack?.(err);
+          socket.emit('room:kicked', { roomCode: cleanCode, reason: err.error });
+          return;
+        }
+
+        const hostId = String(roomDoc.host._id);
+        let guestId = roomDoc.guest ? String(roomDoc.guest._id) : null;
+        let role = null;
+
+        if (user._id === hostId) {
+          role = 'host';
+        } else if (guestId && user._id === guestId) {
+          role = 'guest';
+        } else if (!guestId) {
+          // Atomically claim the 2nd seat so 2 people can't race for guest
+          const claimed = await StudyRoom.findOneAndUpdate(
+            {
+              _id: roomDoc._id,
+              guest: null,
+              host: { $ne: user._id },
+              revokedUsers: { $ne: user._id },
+            },
+            { $set: { guest: user._id } },
+            { new: true }
+          )
+            .populate('problem', 'starterCode')
+            .populate('host', 'name')
+            .populate('guest', 'name');
+
+          if (!claimed) {
+            const err = {
+              error: 'This study room is already full (maximum 2 people).',
+              code: 'ROOM_FULL',
+            };
+            ack?.(err);
+            socket.emit('room:error', err);
+            return;
+          }
+          roomDoc = claimed;
+          guestId = String(roomDoc.guest._id);
+          role = 'guest';
+        } else {
+          const err = {
+            error: 'This study room is already full (maximum 2 people).',
+            code: 'ROOM_FULL',
+          };
+          ack?.(err);
+          socket.emit('room:error', err);
+          return;
+        }
+
+        const entry = await getOrLoadActiveRoom(roomDoc);
+        const color = role === 'host' ? HOST_COLOR : GUEST_COLOR;
+
+        socket.join(cleanCode);
+        socket.data.roomCode = cleanCode;
+        entry.clients.set(socket.id, {
+          socket,
+          userId: user._id,
+          name: user.name,
+          role,
+          color,
+          awarenessClientId: null,
+        });
+
+        // Compute two-way Yjs sync payload
+        const clientSv = toUint8Array(stateVector);
+        const serverDiff =
+          clientSv && clientSv.length > 0
+            ? Y.encodeStateAsUpdate(entry.ydoc, clientSv)
+            : Y.encodeStateAsUpdate(entry.ydoc);
+        const serverStateVector = Y.encodeStateVector(entry.ydoc);
+
+        const participants = buildParticipantsList(entry);
+        const guestInfo = roomDoc.guest
+          ? { _id: String(roomDoc.guest._id), name: roomDoc.guest.name }
+          : null;
+
+        socket.emit('room:sync', {
+          roomCode: cleanCode,
+          role,
+          color,
+          update: Buffer.from(serverDiff),
+          serverStateVector: Buffer.from(serverStateVector),
+          participants,
+          guest: guestInfo,
+          notepadOpen: entry.notepadOpen,
+          lastRunStatus: entry.lastRunStatus,
+        });
+
+        // Broadcast updated presence to both participants
+        io.to(cleanCode).emit('room:presence', {
+          participants,
+          guest: guestInfo,
+        });
+
+        // If a guest just joined and notepad already has text, sync guest's History too
+        if (role === 'guest' && entry.ydoc.getText('notepad').toString().trim()) {
+          scheduleRoomPersist(cleanCode);
+        }
+
+        ack?.({ ok: true, role, color });
+      } catch (err) {
+        console.error('[StudyRoom] room:join error:', err.message);
+        const payload = { error: 'Could not join study room.' };
+        ack?.(payload);
+        socket.emit('room:error', payload);
+      }
+    });
+
+    // Apply incremental Yjs CRDT update (for both code and shared notepad)
+    socket.on('yjs:update', ({ roomCode, update } = {}) => {
+      const code = String(roomCode || '');
+      if (!code || socket.data.roomCode !== code) return;
+
+      const entry = activeRooms.get(code);
+      if (!entry || !entry.clients.has(socket.id)) return;
+
+      const bytes = toUint8Array(update);
+      if (!bytes || bytes.length === 0) return;
+
+      try {
+        Y.applyUpdate(entry.ydoc, bytes, socket.id);
+        socket.to(code).emit('yjs:update', {
+          roomCode: code,
+          update: Buffer.from(bytes),
+        });
+        scheduleRoomPersist(code);
+      } catch (err) {
+        console.error(`[StudyRoom] Invalid Yjs update in ${code}:`, err.message);
+      }
+    });
+
+    // Relay y-monaco awareness updates (live colored cursors + selections)
+    socket.on('awareness:update', ({ roomCode, update, clientId } = {}) => {
+      const code = String(roomCode || '');
+      if (!code || socket.data.roomCode !== code) return;
+
+      const entry = activeRooms.get(code);
+      const client = entry?.clients.get(socket.id);
+      if (!entry || !client) return;
+
+      if (clientId != null) {
+        client.awarenessClientId = clientId;
+      }
+
+      const bytes = toUint8Array(update);
+      if (!bytes || bytes.length === 0) return;
+
+      socket.to(code).emit('awareness:update', {
+        roomCode: code,
+        update: Buffer.from(bytes),
+      });
+    });
+
+    // Either person can open/close the shared notepad; notify partner
+    socket.on('notepad:toggle', ({ roomCode, open } = {}) => {
+      const code = String(roomCode || '');
+      if (!code || socket.data.roomCode !== code) return;
+
+      const entry = activeRooms.get(code);
+      const client = entry?.clients.get(socket.id);
+      if (!entry || !client) return;
+
+      entry.notepadOpen = Boolean(open);
+      socket.to(code).emit('notepad:toggled', {
+        open: entry.notepadOpen,
+        byName: client.name,
+      });
+    });
+
+    // Show the other person's Run/Submit status (never touches solo Attempt status!)
+    socket.on('run:status', ({ roomCode, mode, state, passedCount, totalCount, runtimeMs, summary } = {}) => {
+      const code = String(roomCode || '');
+      if (!code || socket.data.roomCode !== code) return;
+
+      const entry = activeRooms.get(code);
+      const client = entry?.clients.get(socket.id);
+      if (!entry || !client) return;
+
+      const payload = {
+        userId: client.userId,
+        name: client.name,
+        color: client.color,
+        mode: mode === 'submit' ? 'submit' : 'run',
+        state: String(state || 'done').slice(0, 32),
+        passedCount: Number.isFinite(passedCount) ? passedCount : null,
+        totalCount: Number.isFinite(totalCount) ? totalCount : null,
+        runtimeMs: Number.isFinite(runtimeMs) ? runtimeMs : null,
+        summary: String(summary || '').slice(0, 160),
+        at: new Date().toISOString(),
+      };
+
+      entry.lastRunStatus = payload;
+      socket.to(code).emit('run:status', payload);
+    });
+
+    // Explicit save button for shared notepad -> flushes immediately to both histories
+    socket.on('room:save-now', async ({ roomCode } = {}, ack) => {
+      const code = String(roomCode || '');
+      if (!code || socket.data.roomCode !== code) {
+        ack?.({ ok: false, error: 'Not in room.' });
+        return;
+      }
+      try {
+        await persistActiveRoom(code);
+        ack?.({ ok: true, savedAt: new Date().toISOString() });
+      } catch (err) {
+        ack?.({ ok: false, error: err.message });
+      }
+    });
+
+    socket.on('disconnect', () => {
+      leaveCurrentRoom();
+    });
+  });
+
+  return io;
+}

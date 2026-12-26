@@ -264,37 +264,51 @@ export default function HistoryPage() {
         <div className="problem-list">
           {attempts.map((attempt) => {
             const prob = attempt.problem;
+            const isStudySession = Boolean(attempt.studyRoomCode);
+            const reopenUrl = isStudySession
+              ? `/study/${encodeURIComponent(attempt.studyRoomCode)}`
+              : `/problems/${prob.slug}?attempt=${attempt._id}`;
+
             return (
               <div key={attempt._id} className="history-card">
                 <div className="history-card-main">
                   <div className="problem-card-title-row">
                     <Link
-                      to={`/problems/${prob.slug}?attempt=${attempt._id}`}
+                      to={reopenUrl}
                       className="problem-card-title history-title-link"
                     >
                       {renderHighlightedText(prob.title, searchText)}
                     </Link>
-                    <span className={`badge ${getStatusBadgeClass(attempt.status)}`}>
-                      {formatStatusLabel(attempt.status)}
-                    </span>
+                    {isStudySession ? (
+                      <span className="badge badge-size">
+                        Study Room
+                        {attempt.studyPartnerName
+                          ? ` · with ${attempt.studyPartnerName}`
+                          : ''}
+                      </span>
+                    ) : (
+                      <span className={`badge ${getStatusBadgeClass(attempt.status)}`}>
+                        {formatStatusLabel(attempt.status)}
+                      </span>
+                    )}
                     <span
                       className={`badge badge-diff-${prob.difficulty.toLowerCase()}`}
                     >
                       {prob.difficulty}
                     </span>
-                    {attempt.isActive && (
+                    {!isStudySession && attempt.isActive && (
                       <span className="badge badge-size">Active</span>
                     )}
                   </div>
 
                   <div className="history-meta-row">
                     <span>{formatDateTime(attempt.date || attempt.updatedAt)}</span>
-                    {attempt.totalTests > 0 && (
+                    {!isStudySession && attempt.totalTests > 0 && (
                       <span>
                         Tests: {attempt.passedTests}/{attempt.totalTests}
                       </span>
                     )}
-                    <span>Hints: {attempt.hintsUsed || 0}</span>
+                    {!isStudySession && <span>Hints: {attempt.hintsUsed || 0}</span>}
                     {attempt.dryRunInput && <span>Dry run input saved</span>}
                     {attempt.explanationViewed && <span>Explanation viewed</span>}
                   </div>
@@ -307,14 +321,25 @@ export default function HistoryPage() {
                       </div>
                     </div>
                   )}
+
+                  {attempt.sharedNotepad && (
+                    <div className="history-notes-box history-shared-notepad-box">
+                      <span className="history-notes-label">
+                        Shared Notepad
+                        {attempt.studyPartnerName
+                          ? ` (with ${attempt.studyPartnerName})`
+                          : ''}
+                      </span>
+                      <div className="history-notes-preview">
+                        {renderHighlightedText(attempt.sharedNotepad, searchText)}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="history-card-actions">
-                  <Link
-                    to={`/problems/${prob.slug}?attempt=${attempt._id}`}
-                    className="btn"
-                  >
-                    Reopen &rarr;
+                  <Link to={reopenUrl} className="btn">
+                    {isStudySession ? 'Open Room →' : 'Reopen →'}
                   </Link>
                   <button
                     type="button"

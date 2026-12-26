@@ -268,7 +268,11 @@ export async function listAttempts(req, res, next) {
 
     const filtered = attempts.filter((item) => {
       if (!item.problem) return false;
-      if (hasNotesOnly && !String(item.notes || '').trim()) {
+      if (
+        hasNotesOnly &&
+        !String(item.notes || '').trim() &&
+        !String(item.sharedNotepad || '').trim()
+      ) {
         return false;
       }
       if (
@@ -283,6 +287,8 @@ export async function listAttempts(req, res, next) {
           item.problem.title || '',
           ...(item.problem.concepts || []),
           item.notes || '',
+          item.sharedNotepad || '',
+          item.studyPartnerName || '',
         ]
           .join(' ')
           .toLowerCase();

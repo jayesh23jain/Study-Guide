@@ -143,6 +143,9 @@ export default function ProblemDetailPage() {
   const [explanationError, setExplanationError] = useState(null);
   const [dryRunCodeOverride, setDryRunCodeOverride] = useState(null);
 
+  // Phase 9 Study Together button state
+  const [creatingRoom, setCreatingRoom] = useState(false);
+
   // Phase 3 Dry Run state & dedicated full-viewport layout state
   const [dryRunMode, setDryRunMode] = useState(false);
   const [showStatementInDryRun, setShowStatementInDryRun] = useState(false);
@@ -1943,6 +1946,26 @@ export default function ProblemDetailPage() {
       String(explanation.explainedCode || '').trim() !== savedPassedCode.trim()
   );
 
+  async function handleStartStudyRoom() {
+    if (!problem || !user || problem.isEasierProblem || creatingRoom) return;
+    setCreatingRoom(true);
+    try {
+      const res = await authFetch('/api/rooms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ problemSlug: problem.slug }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.room?.roomCode) {
+        navigate(`/study/${encodeURIComponent(data.room.roomCode)}`);
+      } else {
+        setAttemptNotice(data.error || 'Could not create study room.');
+      }
+    } finally {
+      setCreatingRoom(false);
+    }
+  }
+
   return (
     <div className="workspace-split">
       {/* Left Pane: Problem Description & Staged Test Generation Status */}
@@ -1961,22 +1984,36 @@ export default function ProblemDetailPage() {
             </Link>
           )}
 
-          {problem.source === 'user' && !problem.isEasierProblem && (
+          {!problem.isEasierProblem && (
             <div className="problem-pane-actions">
-              <Link
-                to={`/problems/${problem.slug}/edit`}
-                className="btn-secondary"
-              >
-                Edit Problem
-              </Link>
-              <button
-                type="button"
-                className="btn-danger"
-                disabled={deleting}
-                onClick={handleDeleteProblem}
-              >
-                {deleting ? 'Deleting...' : 'Delete'}
-              </button>
+              {user && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={creatingRoom}
+                  onClick={handleStartStudyRoom}
+                >
+                  {creatingRoom ? 'Creating room...' : 'Study Together'}
+                </button>
+              )}
+              {problem.source === 'user' && (
+                <>
+                  <Link
+                    to={`/problems/${problem.slug}/edit`}
+                    className="btn-secondary"
+                  >
+                    Edit Problem
+                  </Link>
+                  <button
+                    type="button"
+                    className="btn-danger"
+                    disabled={deleting}
+                    onClick={handleDeleteProblem}
+                  >
+                    {deleting ? 'Deleting...' : 'Delete'}
+                  </button>
+                </>
+              )}
             </div>
           )}
         </div>

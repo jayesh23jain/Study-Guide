@@ -44,7 +44,7 @@ export default function AppLayout() {
 
       <footer className="status-bar">
         <span>
-          <span className="status-bar-accent">Phase 8</span> · Explanation
+          <span className="status-bar-accent">Phase 9</span> · Study Together
         </span>
         <span>
           JS (v1) · MongoDB:{' '}

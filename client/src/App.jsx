@@ -8,7 +8,8 @@ import ProblemDetailPage from './pages/ProblemDetailPage.jsx';
 import HistoryPage from './pages/HistoryPage.jsx';
 import LoginPage from './pages/LoginPage.jsx';
 import SignupPage from './pages/SignupPage.jsx';
-import PlaceholderPage from './pages/PlaceholderPage.jsx';
+import StudyLobbyPage from './pages/StudyLobbyPage.jsx';
+import StudyRoomPage from './pages/StudyRoomPage.jsx';
 
 export default function App() {
   return (
@@ -23,16 +24,8 @@ export default function App() {
         <Route path="/problems/:slug/edit" element={<EditProblemPage />} />
         <Route path="/problems/:slug" element={<ProblemDetailPage />} />
         <Route path="/history" element={<HistoryPage />} />
-        <Route
-          path="/study"
-          element={
-            <PlaceholderPage
-              phase="Phase 9"
-              title="Study Together"
-              description="Two-person collaborative rooms powered by Socket.IO and Yjs will be built in Phase 9."
-            />
-          }
-        />
+        <Route path="/study" element={<StudyLobbyPage />} />
+        <Route path="/study/:roomCode" element={<StudyRoomPage />} />
       </Route>
     </Routes>
   );

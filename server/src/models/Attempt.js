@@ -115,6 +115,21 @@ const attemptSchema = new mongoose.Schema(
       ),
       default: null,
     },
+    // Phase 9 (Study Together): dedicated history entry storing the shared notepad
+    // for both participants (isActive stays false so solo attempts are never overwritten).
+    studyRoomCode: {
+      type: String,
+      default: null,
+      index: true,
+    },
+    studyPartnerName: {
+      type: String,
+      default: '',
+    },
+    sharedNotepad: {
+      type: String,
+      default: '',
+    },
     isActive: {
       type: Boolean,
       default: true,
