@@ -32,11 +32,14 @@ export function getHintConfig() {
 
 /**
  * Sends a single non-streaming chat completion request to local Ollama.
+ * Used by BOTH Phase 6 hints and Phase 8 explanations (never calls Gemini).
  */
-export async function callOllamaHint({
+export async function callOllamaChat({
   systemPrompt,
   userPrompt,
   temperature = 0.25,
+  numPredict = 320,
+  format = undefined,
   timeoutMs = 120000,
 }) {
   const { baseUrl, model } = getHintConfig();
@@ -44,23 +47,28 @@ export async function callOllamaHint({
   const endpoint = `${baseUrl}/api/chat`;
   const startedAt = Date.now();
 
+  const body = {
+    model,
+    stream: false,
+    options: {
+      temperature,
+      num_predict: numPredict,
+    },
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ],
+  };
+  if (format) {
+    body.format = format;
+  }
+
   let response;
   try {
     response = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model,
-        stream: false,
-        options: {
-          temperature,
-          num_predict: 320,
-        },
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-      }),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
@@ -107,7 +115,7 @@ export async function callOllamaHint({
 
   if (!content) {
     throw new HintServiceError(
-      'Ollama returned an empty hint. Please try again.',
+      'Ollama returned an empty response. Please try again.',
       502,
       'OLLAMA_EMPTY'
     );
@@ -120,4 +128,22 @@ export async function callOllamaHint({
     model,
     durationMs,
   };
+}
+
+/**
+ * Convenience wrapper for Phase 6 hints.
+ */
+export async function callOllamaHint({
+  systemPrompt,
+  userPrompt,
+  temperature = 0.25,
+  timeoutMs = 120000,
+}) {
+  return callOllamaChat({
+    systemPrompt,
+    userPrompt,
+    temperature,
+    numPredict: 320,
+    timeoutMs,
+  });
 }

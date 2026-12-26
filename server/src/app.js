@@ -5,6 +5,7 @@ import authRoutes from './routes/authRoutes.js';
 import problemRoutes from './routes/problemRoutes.js';
 import attemptRoutes from './routes/attemptRoutes.js';
 import hintRoutes from './routes/hintRoutes.js';
+import explanationRoutes from './routes/explanationRoutes.js';
 import aiRoutes from './routes/aiRoutes.js';
 
 // Keeping Express app setup separate from app.listen() (in index.js)
@@ -27,6 +28,7 @@ app.use('/api/auth', authRoutes);
 app.use('/api/problems', problemRoutes);
 app.use('/api/attempts', attemptRoutes);
 app.use('/api/hints', hintRoutes);
+app.use('/api/explanations', explanationRoutes);
 app.use('/api/ai', aiRoutes);
 
 // Catch-all 404 handler for unknown API routes

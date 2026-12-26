@@ -274,117 +274,32 @@ export async function callGeminiHint({
 }
 
 /**
- * Routes a single hint request according to HINT_PROVIDER, handling:
- * - Gemini 429 -> cooldown + Ollama fallback ("Gemini limit reached, using local model")
- * - Gemini 503 / timeout -> Ollama fallback for this hint ONLY (no cooldown)
- * - Both unavailable -> clear 503 error so no hint level is consumed
+ * Routes a single hint request to local Ollama ONLY.
+ * Hard rule: Hints NEVER call Gemini, not even as a fallback.
+ * If Ollama is not running, throws HTTP 503 so no hint level is consumed.
  */
 export async function requestHintFromProvider({
   systemPrompt,
   userPrompt,
   temperature = 0.25,
-  callGeminiImpl = callGeminiHint,
   callOllamaImpl = callOllamaHint,
-  nowFn = Date.now,
 }) {
   const { provider } = getHintProviderConfig();
 
-  if (provider !== 'gemini' && provider !== 'ollama') {
+  if (provider !== 'ollama') {
     throw new HintServiceError(
-      `Unsupported HINT_PROVIDER="${provider}". Set HINT_PROVIDER=gemini or HINT_PROVIDER=ollama in server/.env.`,
+      `Hints use local Ollama only. Set HINT_PROVIDER=ollama in server/.env (currently "${provider}").`,
       500,
       'INVALID_HINT_PROVIDER'
     );
   }
 
-  // Local-only mode: never silently call Gemini
-  if (provider === 'ollama') {
-    const res = await callOllamaImpl({ systemPrompt, userPrompt, temperature });
-    return {
-      content: res.content,
-      provider: 'ollama',
-      model: res.model,
-      durationMs: res.durationMs,
-      fallbackNotice: null,
-    };
-  }
-
-  const now = nowFn();
-
-  // 1. If Gemini is currently in a 429 cooldown window, go straight to Ollama
-  if (now < geminiCooldownUntil) {
-    const remainingSec = Math.max(1, Math.ceil((geminiCooldownUntil - now) / 1000));
-    try {
-      const res = await callOllamaImpl({ systemPrompt, userPrompt, temperature });
-      return {
-        content: res.content,
-        provider: 'ollama',
-        model: res.model,
-        durationMs: res.durationMs,
-        fallbackNotice: GEMINI_LIMIT_FALLBACK_NOTICE,
-      };
-    } catch (ollamaErr) {
-      throw new HintServiceError(
-        `Both hint providers are unavailable: Gemini limit reached (retry in ~${remainingSec}s), and local Ollama failed (${ollamaErr.message}). No hint level was used.`,
-        503,
-        'ALL_HINT_PROVIDERS_UNAVAILABLE'
-      );
-    }
-  }
-
-  // 2. Cooldown passed (or never set): try Gemini once
-  try {
-    const res = await callGeminiImpl({
-      systemPrompt,
-      userPrompt,
-      temperature,
-      nowFn,
-    });
-    geminiCooldownUntil = 0;
-    return {
-      content: res.content,
-      provider: 'gemini',
-      model: res.model,
-      durationMs: res.durationMs,
-      fallbackNotice: null,
-    };
-  } catch (geminiErr) {
-    const isRateLimit = geminiErr?.code === 'GEMINI_RATE_LIMIT';
-    const isTransient =
-      geminiErr?.code === 'GEMINI_BUSY' ||
-      geminiErr?.code === 'GEMINI_TIMEOUT' ||
-      geminiErr?.code === 'GEMINI_NETWORK_ERROR';
-
-    if (!isRateLimit && !isTransient) {
-      throw geminiErr;
-    }
-
-    let fallbackNotice = GEMINI_BUSY_FALLBACK_NOTICE;
-    let geminiReason = 'Gemini is temporarily busy/timed out';
-
-    if (isRateLimit) {
-      const retryMs = Number(geminiErr.retryAfterMs) || DEFAULT_COOLDOWN_MS;
-      geminiCooldownUntil = nowFn() + retryMs;
-      fallbackNotice = GEMINI_LIMIT_FALLBACK_NOTICE;
-      geminiReason = `Gemini limit reached (retry in ~${Math.ceil(retryMs / 1000)}s)`;
-    }
-
-    // Fall back to local Ollama (without setting cooldown for 503/timeout)
-    try {
-      const res = await callOllamaImpl({ systemPrompt, userPrompt, temperature });
-      return {
-        content: res.content,
-        provider: 'ollama',
-        model: res.model,
-        durationMs: res.durationMs,
-        fallbackNotice,
-      };
-    } catch (ollamaErr) {
-      throw new HintServiceError(
-        `Both hint providers are unavailable: ${geminiReason}, and local Ollama failed (${ollamaErr.message}). No hint level was used.`,
-        503,
-        'ALL_HINT_PROVIDERS_UNAVAILABLE'
-      );
-    }
-  }
+  const res = await callOllamaImpl({ systemPrompt, userPrompt, temperature });
+  return {
+    content: res.content,
+    provider: 'ollama',
+    model: res.model,
+    durationMs: res.durationMs,
+    fallbackNotice: null,
+  };
 }

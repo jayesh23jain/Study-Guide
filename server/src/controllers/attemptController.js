@@ -103,12 +103,18 @@ export async function saveAttempt(req, res, next) {
       effectiveHintsUsed >= 3 &&
       (Boolean(attempt?.easierOfferUnlocked) || Boolean(easierOfferUnlocked));
 
+    // Rule 3 (Phase 8): Save passedCode ONLY when this Submit passed all full tests
+    // (examplesOnly / missing full tests already downgraded requestedStatus above).
+    const isFullPassNow =
+      requestedStatus === 'passed' && typeof code === 'string' && code.trim().length > 0;
+
     if (!attempt) {
       const hasNotesText = typeof notes === 'string' && notes.length > 0;
       attempt = await Attempt.create({
         user: req.user._id,
         problem: problem._id,
         code: typeof code === 'string' ? code : problem.starterCode || '',
+        passedCode: isFullPassNow ? code : '',
         status: finalStatus,
         passedTests: Number.isFinite(passedTests) ? passedTests : 0,
         totalTests: Number.isFinite(totalTests) ? totalTests : 0,
@@ -119,11 +125,15 @@ export async function saveAttempt(req, res, next) {
           typeof hintsUsed === 'number' && hintsUsed >= 0 ? hintsUsed : 0,
         easierOfferUnlocked: shouldUnlockEasier,
         explanationViewed: Boolean(explanationViewed),
+        explanation: null,
         isActive: true,
         date: new Date(),
       });
     } else {
       if (typeof code === 'string') attempt.code = code;
+      if (isFullPassNow) {
+        attempt.passedCode = code;
+      }
       attempt.status = finalStatus;
       if (Number.isFinite(passedTests)) attempt.passedTests = passedTests;
       if (Number.isFinite(totalTests)) attempt.totalTests = totalTests;
@@ -183,6 +193,7 @@ export async function startFreshAttempt(req, res, next) {
       user: req.user._id,
       problem: problem._id,
       code: problem.starterCode || '',
+      passedCode: '',
       status: 'in_progress',
       passedTests: 0,
       totalTests: 0,
@@ -192,6 +203,7 @@ export async function startFreshAttempt(req, res, next) {
       easierOfferUnlocked: false,
       dryRunInput: null,
       explanationViewed: false,
+      explanation: null,
       isActive: true,
       date: new Date(),
     });

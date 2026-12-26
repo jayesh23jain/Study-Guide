@@ -5,6 +5,7 @@ import TestInputPanel from '../components/TestInputPanel.jsx';
 import ResultPanel from '../components/ResultPanel.jsx';
 import LearningNotesBox from '../components/LearningNotesBox.jsx';
 import HintPanel from '../components/HintPanel.jsx';
+import ExplanationPanel from '../components/ExplanationPanel.jsx';
 import DryRunPlayer, {
   DryRunControlsBar,
   DryRunInspector,
@@ -135,6 +136,12 @@ export default function ProblemDetailPage() {
   const [easierCreating, setEasierCreating] = useState(false);
   const [easierProgress, setEasierProgress] = useState('');
   const [easierError, setEasierError] = useState(null);
+
+  // Phase 8 Explanation after success state (local Ollama only)
+  const [explanation, setExplanation] = useState(null);
+  const [explanationLoading, setExplanationLoading] = useState(false);
+  const [explanationError, setExplanationError] = useState(null);
+  const [dryRunCodeOverride, setDryRunCodeOverride] = useState(null);
 
   // Phase 3 Dry Run state & dedicated full-viewport layout state
   const [dryRunMode, setDryRunMode] = useState(false);
@@ -587,6 +594,10 @@ export default function ProblemDetailPage() {
     setEasierCreating(false);
     setEasierProgress('');
     setEasierError(null);
+    setExplanation(null);
+    setExplanationLoading(false);
+    setExplanationError(null);
+    setDryRunCodeOverride(null);
     attemptScopeRef.current = 'active';
 
     if (attemptIdFromQuery) {
@@ -728,6 +739,10 @@ export default function ProblemDetailPage() {
       setEasierCreating(false);
       setEasierProgress('');
       setEasierError(null);
+      setExplanation(null);
+      setExplanationLoading(false);
+      setExplanationError(null);
+      setDryRunCodeOverride(null);
       loadedOwnerUserIdRef.current = incomingUserId;
       attemptScopeRef.current = attemptIdFromQuery || 'active';
 
@@ -771,6 +786,11 @@ export default function ProblemDetailPage() {
                 setHintsUsed(Number(found.hintsUsed) || 0);
                 setEasierOfferUnlocked(
                   Boolean(!loaded.isEasierProblem && found.easierOfferUnlocked)
+                );
+                setExplanation(
+                  found.explanation && found.explanation.idea
+                    ? found.explanation
+                    : null
                 );
                 serverNotes = typeof found.notes === 'string' ? found.notes : '';
                 serverNotesUpdatedAt =
@@ -1065,6 +1085,7 @@ export default function ProblemDetailPage() {
     setDryRunPlaying(false);
     setDryRunMode(false);
     setShowStatementInDryRun(false);
+    setDryRunCodeOverride(null);
   }
 
   /**
@@ -1090,6 +1111,7 @@ export default function ProblemDetailPage() {
       ? problem.params.map((p) => parsedParams[p.name].value)
       : freeformParsed.args;
 
+    setDryRunCodeOverride(null);
     setDryRunMode(true);
     setShowStatementInDryRun(false);
     setDryRunPlaying(false);
@@ -1112,6 +1134,55 @@ export default function ProblemDetailPage() {
     if (user) {
       persistAttempt({});
     }
+  }
+
+  /**
+   * Phase 8 Dry Run of saved `passedCode` on Example 1 inside the existing
+   * Phase 3 Web Worker player without overwriting the user's current editor code.
+   */
+  async function handleDryRunPassedCode() {
+    const savedPassingCode = String(activeAttempt?.passedCode || '').trim();
+    if (!problem || !savedPassingCode || !problem.functionName) return;
+
+    if (document.activeElement?.closest?.('.monaco-editor')) {
+      document.activeElement.blur();
+    }
+
+    const hasTypedParams = (problem.params || []).length > 0;
+    const sampleTest = problem.examples?.[0] || problem.tests?.[0] || null;
+
+    let args = [];
+    if (hasTypedParams) {
+      if (sampleTest && sampleTest.input) {
+        args = problem.params.map((p) => sampleTest.input[p.name]);
+      } else if (!hasInputError) {
+        args = problem.params.map((p) => parsedParams[p.name].value);
+      } else {
+        setExplanationError('Provide a valid test input first to dry run.');
+        return;
+      }
+    } else {
+      args = freeformParsed.args || [];
+    }
+
+    setDryRunCodeOverride(savedPassingCode);
+    setDryRunMode(true);
+    setShowStatementInDryRun(false);
+    setDryRunPlaying(false);
+    setDryRunData(null);
+    setDryRunStepIndex(0);
+    setDryRunPhase('preparing');
+
+    const trace = await runDryRunInWorker({
+      code: savedPassingCode,
+      functionName: problem.functionName,
+      args,
+      onPhaseChange: (nextPhase) => setDryRunPhase(nextPhase),
+    });
+
+    setDryRunData(trace);
+    setDryRunStepIndex(0);
+    setDryRunPhase('ready');
   }
 
   /**
@@ -1589,6 +1660,49 @@ export default function ProblemDetailPage() {
     }
   }
 
+  /**
+   * Phase 8: Requests or reuses the saved Ollama explanation for `attempt.passedCode`.
+   * Never calls Gemini. Never explains unsubmitted editor code.
+   */
+  async function handleGenerateExplanation(regenerate = false) {
+    if (!problem || !user || explanationLoading) return;
+
+    setExplanationLoading(true);
+    setExplanationError(null);
+
+    try {
+      const res = await authFetch('/api/explanations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          problemSlug: problem.slug,
+          attemptId: activeAttemptIdRef.current || undefined,
+          regenerate: Boolean(regenerate),
+        }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          data.error || `Could not generate explanation (HTTP ${res.status}).`
+        );
+      }
+
+      if (data.explanation) {
+        setExplanation(data.explanation);
+        setActiveAttempt((prev) =>
+          prev
+            ? { ...prev, explanation: data.explanation, explanationViewed: true }
+            : prev
+        );
+      }
+    } catch (err) {
+      setExplanationError(err.message || 'Could not generate explanation.');
+    } finally {
+      setExplanationLoading(false);
+    }
+  }
+
   if (loading) {
     return (
       <section className="page-container">
@@ -1673,6 +1787,11 @@ export default function ProblemDetailPage() {
             <span className="editor-tab-dot" />
             <span>{fileName}</span>
             <span className="badge badge-size">Dry Run</span>
+            {dryRunCodeOverride !== null && (
+              <span className="badge badge-diff-easy">
+                Passing code · Example 1
+              </span>
+            )}
             <span className="muted-inline">{problem.title}</span>
           </div>
 
@@ -1688,7 +1807,11 @@ export default function ProblemDetailPage() {
               type="button"
               className="btn-secondary"
               disabled={dryRunBusy}
-              onClick={handleDryRun}
+              onClick={
+                dryRunCodeOverride !== null
+                  ? handleDryRunPassedCode
+                  : handleDryRun
+              }
             >
               {dryRunPhase === 'preparing'
                 ? 'Preparing...'
@@ -1748,8 +1871,10 @@ export default function ProblemDetailPage() {
               aria-label="Code editor"
             >
               <CodeEditor
-                value={code}
-                onChange={handleCodeChange}
+                value={dryRunCodeOverride !== null ? dryRunCodeOverride : code}
+                onChange={
+                  dryRunCodeOverride !== null ? () => {} : handleCodeChange
+                }
                 highlightedLine={activeDryRunLine}
               />
             </section>
@@ -1809,9 +1934,14 @@ export default function ProblemDetailPage() {
     (Boolean(submitResult?.allPassed) || activeAttempt?.status === 'passed');
   const showEasierOffer =
     !problem.isEasierProblem &&
-    easierOfferUnlocked &&
-    !mainProblemSolved &&
     (problem.easierProblemStatus === 'verified' || problem.source === 'user');
+  const attemptPassed = activeAttempt?.status === 'passed';
+  const savedPassedCode = String(activeAttempt?.passedCode || '');
+  const explanationOutdated = Boolean(
+    explanation &&
+      savedPassedCode.trim() &&
+      String(explanation.explainedCode || '').trim() !== savedPassedCode.trim()
+  );
 
   return (
     <div className="workspace-split">
@@ -1904,7 +2034,7 @@ export default function ProblemDetailPage() {
           </div>
         </div>
 
-        {/* Phase 7: Offer "Try an easier one" after all 3 hints + another failed Submit */}
+        {/* Phase 7: Always show "Try an easier one" on original problems (never on easier problems) */}
         {showEasierOffer && (
           <div className="easier-offer-banner" role="region" aria-label="Warm-up suggestion">
             <div className="easier-offer-top">
@@ -1912,14 +2042,16 @@ export default function ProblemDetailPage() {
                 <strong className="easier-offer-title">
                   {problem.easierProblemStatus === 'unverified'
                     ? 'Warm-up could not be verified'
-                    : 'Stuck after all 3 hints?'}
+                    : easierOfferUnlocked
+                      ? 'Stuck after all 3 hints?'
+                      : 'Want a quicker warm-up first?'}
                 </strong>
                 <p className="easier-offer-text">
                   {problem.easierProblemStatus === 'verified'
-                    ? `Try a quick verified warm-up${problem.easierProblemTitle ? ` (${problem.easierProblemTitle})` : ''} first. Your code here will stay saved.`
+                    ? `Try a verified warm-up${problem.easierProblemTitle ? ` (${problem.easierProblemTitle})` : ''} anytime. Your code here is saved first.`
                     : problem.easierProblemStatus === 'unverified'
                       ? 'An unverified warm-up is never offered. Retry to generate and verify a new one — your code here stays untouched.'
-                      : 'Generate and verify a quick warm-up problem to build momentum. Your code here stays saved.'}
+                      : 'Create and verify a warm-up problem with Gemini on click. Your code here is saved first.'}
                 </p>
               </div>
 
@@ -2367,6 +2499,16 @@ export default function ProblemDetailPage() {
               <span>Hints ({hintsUsed}/3)</span>
               {hintsUsed > 0 && <span className="status-dot warn" />}
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={bottomTab === 'explanation'}
+              className={`drawer-tab ${bottomTab === 'explanation' ? 'active' : ''}`}
+              onClick={() => setBottomTab('explanation')}
+            >
+              <span>{attemptPassed ? 'Explanation' : '🔒 Explanation'}</span>
+              {explanation && <span className="status-dot ok" />}
+            </button>
           </div>
 
           {bottomTab === 'input' ? (
@@ -2400,7 +2542,7 @@ export default function ProblemDetailPage() {
               currentStepIndex={dryRunStepIndex}
               onStepChange={setDryRunStepIndex}
             />
-          ) : (
+          ) : bottomTab === 'hints' ? (
             <HintPanel
               isLoggedIn={Boolean(user)}
               problemSlug={problem.slug}
@@ -2416,6 +2558,21 @@ export default function ProblemDetailPage() {
               onRetryHint={(lvl, q) =>
                 handleRequestHint(lvl, q, { retry: true })
               }
+            />
+          ) : (
+            <ExplanationPanel
+              isLoggedIn={Boolean(user)}
+              problemSlug={problem.slug}
+              isPassed={attemptPassed}
+              passedCode={savedPassedCode}
+              explanation={explanation}
+              explanationOutdated={explanationOutdated}
+              loading={explanationLoading}
+              error={explanationError}
+              canDryRun={Boolean(problem.functionName && savedPassedCode.trim())}
+              hasExample={Boolean(problem.examples?.length > 0)}
+              onGenerate={handleGenerateExplanation}
+              onDryRunPassedCode={handleDryRunPassedCode}
             />
           )}
         </div>

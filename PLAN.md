@@ -72,21 +72,27 @@ Done when: reopening an attempt restores everything.
 Build: a "What I learned" box on each problem, auto-saved to the attempt and searchable in History.
 
 ## Phase 6: Hint-only AI
-Requires: `HINT_PROVIDER=gemini` or `ollama` and `GEMINI_HINT_MODEL` (separate from `GEMINI_MODEL`, using server-side `GEMINI_API_KEY`) plus local Ollama (`OLLAMA_BASE_URL=http://localhost:11434`, `OLLAMA_MODEL`) in `server/.env`.
+Requires: `HINT_PROVIDER=ollama`, `OLLAMA_BASE_URL=http://localhost:11434`, and `OLLAMA_MODEL` in `server/.env`. Uses local Ollama only — never calls Gemini for hints, not even as a fallback.
 Build:
 - Server route (`POST /api/hints`) with 3 sequential levels unlocked in order: (1) spot what is wrong/slow + one guiding question (no new data structures or formulas), (2) approach in plain words, (3) short plain-English outline with at least two `[fill in ...]` gaps (1 request + at most 1 corrective request if `< 2` gaps, then generic template; no retry loops).
-- Provider routing: when `HINT_PROVIDER=gemini`, a `429` switches immediately to Ollama with `"Gemini limit reached, using local model"` until Gemini's retry window passes, then returns to Gemini; a `503`/timeout uses Ollama for that hint only without setting a cooldown. When `HINT_PROVIDER=ollama`, uses local Ollama only. If both are unavailable, return a clear error and do not consume a hint level.
+- If Ollama is not running, return a clear error without using a hint level.
 - Send the user's current code and last failed test (never any reference solution or concept tags). Help finish the user's valid approach (respecting problem rules like original indices); suggest a faster approach only if a test hit Time Limit Exceeded or clearly cannot fit the constraints.
-- System prompt forbids full code even when asked; server filters out both fenced and unfenced code from the complete reply before returning any of it for both providers.
+- System prompt forbids full code even when asked; server filters out both fenced and unfenced code from the complete reply before returning any of it.
 - Add "Not helpful" to generate one fresh replacement hint at the same level (once per level) without consuming another level.
-- Label each saved hint with the provider (`gemini` or `ollama`) and model that wrote it, save to the active attempt, and increment `hintsUsed` only on successful generation.
-Done when: asking "just give me the answer" still returns only a hint with no code, Gemini `429` falls back to Ollama with cooldown and recovers afterward, "Not helpful" gives one replacement without burning a level, hints save and restore with provider labels, and both-offline shows a clear error without using a level.
+- Show "AI hints can be wrong", label each saved hint with the provider (`ollama`) and model, save to the active attempt, and increment `hintsUsed` only on successful generation.
+Done when: asking "just give me the answer" still returns only a hint with no code, "Not helpful" gives one replacement without burning a level, hints save and restore with the attempt, and stopping Ollama shows a clear offline message without using Gemini or consuming a hint level.
 
 ## Phase 7: Easier question fallback
-Build: after all 3 hints and another failed submit, offer the linked easier problem (only if verified; if unverified, do not offer it and allow a retry). Keep easier problems hidden until offered here, and never make an easier problem for an easier problem. After solving it, show "Back to the original".
+Build: show "Try an easier one" on every original problem at any time (never on an easier problem). Save the user's code first, use the saved verified warm-up if present, or create and verify one with Gemini only when clicked if missing (never offer an unverified one; on failure show the reason and Retry while keeping the user's code unchanged). Keep easier problems hidden from the main problem list. On an easier problem, always show "Back to your problem" (and highlight it after solving) so the user can return with their saved code intact.
 
 ## Phase 8: Explanation after success
-Build: unlocked only when all tests pass. Show the idea, step-by-step algorithm, time and space complexity, and a dry run of one example in the Phase 3 player. Save it with the attempt.
+Requires: local Ollama (`OLLAMA_BASE_URL`, `OLLAMA_MODEL`) — never calls Gemini, not even as a fallback.
+Build:
+- Unlocked only after all full tests pass (`attempt.status === "passed"`). Save `passedCode` when all full tests pass; for older passed attempts without `passedCode`, ask the user to Submit again.
+- Explain the user's saved `passedCode` (not whatever is currently in the editor): core idea, step-by-step algorithm, time and space complexity.
+- Dry run the user's real `passedCode` on Example 1 in the existing Phase 3 Web Worker player.
+- Save the explanation with the attempt and reuse it; if a later passing solution differs from the explained code, offer to regenerate instead of silently reusing the old explanation.
+- If Ollama is not running, show a clear offline message. Show "AI explanations can be wrong".
 
 ## Phase 9: Study together
 Build: room link for two people, shared editor with Yjs, live cursors, and a shared notepad either person can open to explain the solution. Save the notepad to both histories.

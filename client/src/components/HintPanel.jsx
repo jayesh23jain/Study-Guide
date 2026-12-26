@@ -100,13 +100,17 @@ export default function HintPanel({
   return (
     <div className="runner-panel-body">
       <div className="hint-context-row">
-        <span className="badge badge-neutral">Hint-only AI</span>
+        <span className="badge hint-provider-badge hint-provider-ollama">
+          Ollama (local)
+        </span>
         <span className="muted-inline">
           {lastFailedTest
             ? `Using your code + last failed test (${lastFailedTest.label || lastFailedTest.status})`
             : 'Using your current code (no reference solution is ever sent)'}
         </span>
       </div>
+
+      <p className="ai-disclaimer">AI hints can be wrong.</p>
 
       {/* Optional question input */}
       <input
