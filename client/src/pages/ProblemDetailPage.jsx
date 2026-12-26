@@ -3,12 +3,19 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import CodeEditor from '../components/CodeEditor.jsx';
 import TestInputPanel from '../components/TestInputPanel.jsx';
 import ResultPanel from '../components/ResultPanel.jsx';
+import LearningNotesBox from '../components/LearningNotesBox.jsx';
 import DryRunPlayer, {
   DryRunControlsBar,
   DryRunInspector,
 } from '../components/DryRunPlayer.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
-import { authFetch } from '../utils/authFetch.js';
+import { authFetch, getStoredToken } from '../utils/authFetch.js';
+import {
+  clearNotesDraft,
+  readNotesDraft,
+  resolveNotesDraft,
+  saveNotesDraft,
+} from '../utils/notesDraftStorage.js';
 import {
   formatParamForInput,
   getDefaultInputText,
@@ -90,6 +97,18 @@ export default function ProblemDetailPage() {
   const [attemptNotice, setAttemptNotice] = useState('');
   const [savingAttempt, setSavingAttempt] = useState(false);
   const activeAttemptIdRef = useRef(null);
+
+  // Phase 5 learning notes state (user-ID-scoped local draft + timestamp conflict protection)
+  const [notes, setNotes] = useState('');
+  const [notesSaveState, setNotesSaveState] = useState('idle');
+  const [notesSaveMessage, setNotesSaveMessage] = useState('');
+  const [notesConflict, setNotesConflict] = useState(null);
+  const notesRef = useRef('');
+  const lastSavedNotesRef = useRef('');
+  const loadedOwnerUserIdRef = useRef(null);
+  const problemSlugRef = useRef('');
+  const attemptScopeRef = useRef('active');
+  const notesConflictRef = useRef(null);
 
   // Runner & input state
   const [rawInputs, setRawInputs] = useState({});
@@ -347,37 +366,61 @@ export default function ProblemDetailPage() {
       showSavedToast = false,
     } = {}) => {
       if (!user || !problem) return null;
+      // Guard: never sync another account's in-memory state under a new login
+      if (
+        loadedOwnerUserIdRef.current &&
+        String(loadedOwnerUserIdRef.current) !== String(user._id)
+      ) {
+        return null;
+      }
 
       setSavingAttempt(true);
       try {
+        const bodyPayload = {
+          problemSlug: problem.slug,
+          attemptId: activeAttemptIdRef.current || undefined,
+          code: codeValue,
+          status: status || undefined,
+          passedTests,
+          totalTests,
+          dryRunInput: {
+            rawInputs: rawInputsValue,
+            freeformArgsText: freeformValue,
+          },
+          examplesOnly,
+        };
+
+        // Include latest notes unless the user hasn't resolved a timestamp conflict yet
+        if (!notesConflictRef.current) {
+          bodyPayload.notes = notesRef.current;
+        }
+
         const res = await authFetch('/api/attempts/save', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            problemSlug: problem.slug,
-            attemptId: activeAttemptIdRef.current || undefined,
-            code: codeValue,
-            status: status || undefined,
-            passedTests,
-            totalTests,
-            dryRunInput: {
-              rawInputs: rawInputsValue,
-              freeformArgsText: freeformValue,
-            },
-            examplesOnly,
-          }),
+          body: JSON.stringify(bodyPayload),
         });
 
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           // On 401 expired session, authFetch pops up SessionExpiredModal while
-          // keeping the user's code completely intact in Monaco Editor!
+          // keeping both editor code AND unsaved notes completely intact!
           return null;
         }
 
         if (data.attempt) {
           activeAttemptIdRef.current = data.attempt._id;
           setActiveAttempt(data.attempt);
+          if (!notesConflictRef.current) {
+            lastSavedNotesRef.current = data.attempt.notes ?? '';
+            clearNotesDraft({
+              userId: user._id,
+              slug: problem.slug,
+              attemptScope: attemptScopeRef.current,
+            });
+            setNotesSaveState('saved');
+            setNotesSaveMessage('Saved to active attempt.');
+          }
           if (data.examplesOnlyDowngraded) {
             setAttemptNotice(
               'Examples only — saved as In Progress (not marked Passed until full tests run).'
@@ -396,6 +439,135 @@ export default function ProblemDetailPage() {
     [user, problem, code, rawInputs, freeformArgsText]
   );
 
+  // Sync only "What I learned" notes to the active attempt without touching code/status
+  const syncNotesOnly = useCallback(
+    async (textToSave) => {
+      if (!user || !problem) return false;
+      if (String(loadedOwnerUserIdRef.current) !== String(user._id)) {
+        return false;
+      }
+
+      setNotesSaveState('saving');
+      setNotesSaveMessage('Saving notes...');
+
+      try {
+        const res = await authFetch('/api/attempts/save', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            problemSlug: problem.slug,
+            attemptId: activeAttemptIdRef.current || undefined,
+            notes: textToSave,
+          }),
+        });
+
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (res.status === 401) {
+            setNotesSaveState('local-only');
+            setNotesSaveMessage(
+              'Login expired — notes are safe locally under your account. Log in again to sync.'
+            );
+          } else {
+            setNotesSaveState('error');
+            setNotesSaveMessage(data.error || 'Could not save notes (kept locally).');
+          }
+          return false;
+        }
+
+        if (data.attempt) {
+          activeAttemptIdRef.current = data.attempt._id;
+          setActiveAttempt(data.attempt);
+          lastSavedNotesRef.current = data.attempt.notes ?? textToSave;
+
+          // Clear local draft only if the user hasn't typed more text while saving
+          if (notesRef.current === textToSave) {
+            clearNotesDraft({
+              userId: user._id,
+              slug: problem.slug,
+              attemptScope: attemptScopeRef.current,
+            });
+            setNotesSaveState('saved');
+            setNotesSaveMessage('Saved to active attempt.');
+          }
+        }
+        return true;
+      } catch {
+        setNotesSaveState('error');
+        setNotesSaveMessage('Offline — notes kept safely in your browser draft.');
+        return false;
+      }
+    },
+    [user, problem]
+  );
+
+  function handleNotesChange(nextText) {
+    setNotes(nextText);
+    notesRef.current = nextText;
+
+    // Scope local draft strictly to the owning account ID (never another user's key)
+    const draftOwnerId = user?._id
+      ? String(user._id)
+      : sessionExpired
+        ? loadedOwnerUserIdRef.current
+        : null;
+
+    if (draftOwnerId && problem?.slug) {
+      saveNotesDraft({
+        userId: draftOwnerId,
+        slug: problem.slug,
+        attemptScope: attemptScopeRef.current,
+        text: nextText,
+      });
+    }
+
+    if (user) {
+      setNotesSaveState('dirty');
+      setNotesSaveMessage('Auto-saving shortly...');
+    } else if (sessionExpired) {
+      setNotesSaveState('local-only');
+      setNotesSaveMessage(
+        'Login expired — draft kept locally under your account; log in again to sync.'
+      );
+    } else {
+      setNotesSaveState('local-only');
+      setNotesSaveMessage('Log in to save learning notes to History.');
+    }
+  }
+
+  function handleKeepServerNotes() {
+    if (!notesConflict || !user || !problem) return;
+    clearNotesDraft({
+      userId: user._id,
+      slug: problem.slug,
+      attemptScope: attemptScopeRef.current,
+    });
+    const serverText = notesConflict.serverNotes;
+    setNotes(serverText);
+    notesRef.current = serverText;
+    lastSavedNotesRef.current = serverText;
+    setNotesConflict(null);
+    notesConflictRef.current = null;
+    setNotesSaveState('saved');
+    setNotesSaveMessage('Kept server notes.');
+  }
+
+  async function handleUseLocalDraft() {
+    if (!notesConflict || !user || !problem) return;
+    const draftText = notesConflict.draft.text;
+    setNotesConflict(null);
+    notesConflictRef.current = null;
+    setNotes(draftText);
+    notesRef.current = draftText;
+    saveNotesDraft({
+      userId: user._id,
+      slug: problem.slug,
+      attemptScope: attemptScopeRef.current,
+      text: draftText,
+    });
+    await syncNotesOnly(draftText);
+  }
+
   async function handleStartFresh() {
     if (!problem) return;
 
@@ -412,6 +584,22 @@ export default function ProblemDetailPage() {
     setDryRunMode(false);
     setRestoredFromHistory(false);
     setAttemptNotice('');
+
+    if (user) {
+      clearNotesDraft({
+        userId: user._id,
+        slug: problem.slug,
+        attemptScope: attemptScopeRef.current,
+      });
+    }
+    setNotes('');
+    notesRef.current = '';
+    lastSavedNotesRef.current = '';
+    setNotesConflict(null);
+    notesConflictRef.current = null;
+    setNotesSaveState('idle');
+    setNotesSaveMessage('');
+    attemptScopeRef.current = 'active';
 
     if (attemptIdFromQuery) {
       setSearchParams({}, { replace: true });
@@ -430,25 +618,91 @@ export default function ProblemDetailPage() {
       if (res.ok && data.attempt) {
         activeAttemptIdRef.current = data.attempt._id;
         setActiveAttempt(data.attempt);
-        setAttemptNotice('Started a fresh attempt (previous attempt kept in History).');
+        setAttemptNotice(
+          'Started a fresh attempt (previous attempt kept in History).'
+        );
       }
     } finally {
       setSavingAttempt(false);
     }
   }
 
+  // Debounced auto-save (1s after typing pause, or immediately after same user re-logs in)
+  useEffect(() => {
+    if (!user || !problem || loading || notesConflict) return undefined;
+    if (String(loadedOwnerUserIdRef.current) !== String(user._id)) {
+      return undefined;
+    }
+    if (notes === lastSavedNotesRef.current) return undefined;
+
+    const timer = setTimeout(() => {
+      syncNotesOnly(notes);
+    }, 1000);
+
+    return () => clearTimeout(timer);
+  }, [notes, user, problem, loading, notesConflict, syncNotesOnly]);
+
+  // Flush unsaved notes on page leave / tab close using keepalive fetch
+  useEffect(() => {
+    const flushUnsavedNotes = () => {
+      const token = getStoredToken();
+      const ownerId = loadedOwnerUserIdRef.current;
+      const currentSlug = problemSlugRef.current;
+      if (!token || !ownerId || !currentSlug) return;
+      if (notesConflictRef.current) return;
+      if (notesRef.current === lastSavedNotesRef.current) return;
+      // Ensure logged-in user still owns the loaded notes
+      if (!user || String(user._id) !== String(ownerId)) return;
+
+      fetch('/api/attempts/save', {
+        method: 'POST',
+        keepalive: true,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          problemSlug: currentSlug,
+          attemptId: activeAttemptIdRef.current || undefined,
+          notes: notesRef.current,
+        }),
+      }).catch(() => {});
+    };
+
+    window.addEventListener('beforeunload', flushUnsavedNotes);
+    return () => {
+      window.removeEventListener('beforeunload', flushUnsavedNotes);
+      flushUnsavedNotes();
+    };
+  }, [user]);
+
   useEffect(() => {
     if (authLoading) return;
-    // Never reload/wipe editor code while a session-expired re-login modal is open
-    // or right after the user re-logs into the exact same problem!
+
     const currentKey = `${slug}:${attemptIdFromQuery}`;
+    const incomingUserId = user?._id ? String(user._id) : null;
+    const loadedOwnerId = loadedOwnerUserIdRef.current;
+
+    // 1. If the session just expired mid-edit, keep the current user's code & notes intact
+    //    behind SessionExpiredModal (do NOT reload or wipe state!).
     if (sessionExpired && loadedKeyRef.current === currentKey) {
       return;
     }
-    if (loadedKeyRef.current === currentKey && problem && !error) {
+
+    // 2. If the EXACT SAME user re-logged in via SessionExpiredModal on this same problem,
+    //    keep their unsaved code & notes intact so debounced auto-save syncs them immediately!
+    if (
+      loadedKeyRef.current === currentKey &&
+      problem &&
+      !error &&
+      incomingUserId &&
+      loadedOwnerId === incomingUserId
+    ) {
       return;
     }
 
+    // 3. Otherwise (new problem, logged out, OR a DIFFERENT user logged in inside the modal),
+    //    never show or sync the previous account's notes — reload cleanly for the current user!
     let cancelled = false;
     activeRunIdRef.current += 1;
 
@@ -470,6 +724,15 @@ export default function ProblemDetailPage() {
       activeAttemptIdRef.current = null;
       setRestoredFromHistory(false);
       setAttemptNotice('');
+      setNotes('');
+      notesRef.current = '';
+      lastSavedNotesRef.current = '';
+      setNotesConflict(null);
+      notesConflictRef.current = null;
+      setNotesSaveState('idle');
+      setNotesSaveMessage('');
+      loadedOwnerUserIdRef.current = incomingUserId;
+      attemptScopeRef.current = attemptIdFromQuery || 'active';
 
       try {
         const response = await authFetch(
@@ -484,11 +747,14 @@ export default function ProblemDetailPage() {
         if (cancelled) return;
 
         const loaded = data.problem;
+        problemSlugRef.current = loaded.slug;
         setProblem(loaded);
         lastStarterRef.current = loaded.starterCode || '';
         let initialCode = loaded.starterCode || '';
         let initialInputs = buildInitialParamInputs(loaded);
         let initialFreeform = '';
+        let serverNotes = '';
+        let serverNotesUpdatedAt = null;
 
         // Restore reopened attempt (?attempt=<id>) OR current active attempt when logged in
         if (user) {
@@ -504,6 +770,10 @@ export default function ProblemDetailPage() {
                 activeAttemptIdRef.current = found._id;
                 setActiveAttempt(found);
                 setRestoredFromHistory(Boolean(attemptIdFromQuery));
+                serverNotes = typeof found.notes === 'string' ? found.notes : '';
+                serverNotesUpdatedAt =
+                  found.notesUpdatedAt || found.updatedAt || found.date || null;
+
                 if (typeof found.code === 'string' && found.code.trim()) {
                   initialCode = found.code;
                 }
@@ -533,6 +803,49 @@ export default function ProblemDetailPage() {
         setCode(initialCode);
         setRawInputs(initialInputs);
         setFreeformArgsText(initialFreeform);
+
+        // Resolve user-ID-scoped local draft vs server notes by timestamp
+        if (user) {
+          const draft = readNotesDraft({
+            userId: user._id,
+            slug: loaded.slug,
+            attemptScope: attemptScopeRef.current,
+          });
+          const resolution = resolveNotesDraft({
+            draft,
+            serverNotes,
+            serverUpdatedAt: serverNotesUpdatedAt,
+          });
+
+          if (resolution.action === 'use-draft') {
+            lastSavedNotesRef.current = serverNotes;
+            setNotes(resolution.draft.text);
+            notesRef.current = resolution.draft.text;
+            setNotesSaveState('dirty');
+            setNotesSaveMessage('Restored unsaved local draft — syncing...');
+          } else if (resolution.action === 'conflict') {
+            lastSavedNotesRef.current = serverNotes;
+            setNotes(serverNotes);
+            notesRef.current = serverNotes;
+            setNotesConflict(resolution);
+            notesConflictRef.current = resolution;
+            setNotesSaveState('conflict');
+            setNotesSaveMessage(
+              'Choose whether to keep server notes or use your older local draft.'
+            );
+          } else {
+            clearNotesDraft({
+              userId: user._id,
+              slug: loaded.slug,
+              attemptScope: attemptScopeRef.current,
+            });
+            lastSavedNotesRef.current = serverNotes;
+            setNotes(serverNotes);
+            notesRef.current = serverNotes;
+            setNotesSaveState(serverNotes ? 'saved' : 'idle');
+            setNotesSaveMessage('');
+          }
+        }
 
         const hasRefAndSig =
           Boolean(loaded.referenceSolution) &&
@@ -1631,6 +1944,18 @@ export default function ProblemDetailPage() {
             </ul>
           </div>
         )}
+
+        {/* Phase 5: "What I learned" auto-saved notes box */}
+        <LearningNotesBox
+          notes={notes}
+          onChange={handleNotesChange}
+          saveState={notesSaveState}
+          saveMessage={notesSaveMessage}
+          isLoggedIn={Boolean(user)}
+          conflict={notesConflict}
+          onKeepServerNotes={handleKeepServerNotes}
+          onUseLocalDraft={handleUseLocalDraft}
+        />
       </aside>
 
       {/* Right Pane: Monaco Editor + Test Input / Result Drawer */}

@@ -39,10 +39,14 @@ const attemptSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
-    // Reserved for Phase 5 ("What I learned" notes)
+    // Phase 5 ("What I learned" notes) + timestamp for draft-vs-server conflict detection
     notes: {
       type: String,
       default: '',
+    },
+    notesUpdatedAt: {
+      type: Date,
+      default: null,
     },
     // Reserved for Phase 6 / 7 (Hint-only AI & easier problem fallback)
     hintsUsed: {

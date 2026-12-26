@@ -3,6 +3,7 @@ import Attempt from '../models/Attempt.js';
 import Problem from '../models/Problem.js';
 
 const ALLOWED_STATUSES = new Set(['in_progress', 'passed', 'failed']);
+const MAX_NOTES_LENGTH = 10000;
 
 function userCanAccessProblem(problem, userId) {
   if (!problem) return false;
@@ -43,6 +44,11 @@ export async function saveAttempt(req, res, next) {
     const slug = String(problemSlug || '').toLowerCase().trim();
     if (!slug) {
       return res.status(400).json({ error: 'problemSlug is required.' });
+    }
+    if (typeof notes === 'string' && notes.length > MAX_NOTES_LENGTH) {
+      return res.status(400).json({
+        error: `Notes must be ${MAX_NOTES_LENGTH.toLocaleString('en-US')} characters or fewer.`,
+      });
     }
 
     const problem = await Problem.findOne({ slug });
@@ -86,6 +92,7 @@ export async function saveAttempt(req, res, next) {
     }
 
     if (!attempt) {
+      const hasNotesText = typeof notes === 'string' && notes.length > 0;
       attempt = await Attempt.create({
         user: req.user._id,
         problem: problem._id,
@@ -95,6 +102,7 @@ export async function saveAttempt(req, res, next) {
         totalTests: Number.isFinite(totalTests) ? totalTests : 0,
         dryRunInput: dryRunInput !== undefined ? dryRunInput : null,
         notes: typeof notes === 'string' ? notes : '',
+        notesUpdatedAt: hasNotesText ? new Date() : null,
         hintsUsed:
           typeof hintsUsed === 'number' && hintsUsed >= 0 ? hintsUsed : 0,
         explanationViewed: Boolean(explanationViewed),
@@ -110,7 +118,10 @@ export async function saveAttempt(req, res, next) {
         attempt.dryRunInput = dryRunInput;
         attempt.markModified('dryRunInput');
       }
-      if (typeof notes === 'string') attempt.notes = notes;
+      if (typeof notes === 'string' && notes !== attempt.notes) {
+        attempt.notes = notes;
+        attempt.notesUpdatedAt = new Date();
+      }
       if (typeof hintsUsed === 'number' && hintsUsed >= 0) {
         attempt.hintsUsed = Math.max(attempt.hintsUsed || 0, hintsUsed);
       }
@@ -217,6 +228,8 @@ export async function listAttempts(req, res, next) {
 
     const difficultyFilter = String(req.query.difficulty || '').trim();
     const searchFilter = String(req.query.search || '').trim().toLowerCase();
+    const hasNotesOnly =
+      req.query.hasNotes === 'true' || req.query.hasNotes === '1';
 
     const attempts = await Attempt.find(query)
       .populate('problem', 'slug title difficulty source concepts')
@@ -225,6 +238,9 @@ export async function listAttempts(req, res, next) {
 
     const filtered = attempts.filter((item) => {
       if (!item.problem) return false;
+      if (hasNotesOnly && !String(item.notes || '').trim()) {
+        return false;
+      }
       if (
         difficultyFilter &&
         ['Easy', 'Medium', 'Hard'].includes(difficultyFilter) &&

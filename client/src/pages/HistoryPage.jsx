@@ -33,12 +33,31 @@ function formatDateTime(value) {
   }
 }
 
+// Safely highlight search matches inside learning notes without raw HTML injection
+function renderHighlightedText(text, query) {
+  const cleanQuery = String(query || '').trim();
+  if (!cleanQuery) return text;
+
+  const escaped = cleanQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const parts = String(text).split(new RegExp(`(${escaped})`, 'gi'));
+  return parts.map((part, idx) =>
+    part.toLowerCase() === cleanQuery.toLowerCase() ? (
+      <mark key={idx} className="search-mark">
+        {part}
+      </mark>
+    ) : (
+      part
+    )
+  );
+}
+
 export default function HistoryPage() {
   const { user, loading: authLoading } = useAuth();
 
   const [attempts, setAttempts] = useState([]);
   const [statusFilter, setStatusFilter] = useState('all');
   const [difficultyFilter, setDifficultyFilter] = useState('All');
+  const [hasNotesOnly, setHasNotesOnly] = useState(false);
   const [searchText, setSearchText] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -59,6 +78,7 @@ export default function HistoryPage() {
         const params = new URLSearchParams();
         if (statusFilter !== 'all') params.set('status', statusFilter);
         if (difficultyFilter !== 'All') params.set('difficulty', difficultyFilter);
+        if (hasNotesOnly) params.set('hasNotes', 'true');
         if (searchText.trim()) params.set('search', searchText.trim());
 
         const qs = params.toString();
@@ -83,7 +103,7 @@ export default function HistoryPage() {
     return () => {
       cancelled = true;
     };
-  }, [user, statusFilter, difficultyFilter, searchText]);
+  }, [user, statusFilter, difficultyFilter, hasNotesOnly, searchText]);
 
   async function handleDelete(attemptId) {
     const confirmed = window.confirm('Delete this saved attempt from History?');
@@ -123,8 +143,8 @@ export default function HistoryPage() {
           <span className="eyebrow">Private History</span>
           <h1 className="page-title">Log in to view your History</h1>
           <p className="page-subtitle">
-            Your saved attempts, code, dry-run inputs, and progress are private
-            to your account.
+            Your saved attempts, code, dry-run inputs, and learning notes are
+            private to your account.
           </p>
           <div className="badge-row">
             <Link
@@ -151,11 +171,11 @@ export default function HistoryPage() {
     <section className="page-container">
       <div className="page-header-row">
         <div>
-          <span className="eyebrow">Private Attempts</span>
+          <span className="eyebrow">Private Attempts &amp; Notes</span>
           <h1 className="page-title">History</h1>
           <p className="page-subtitle">
-            Reopen any attempt to restore your exact code, test/dry-run input,
-            status, and saved metadata.
+            Search your past attempts and &ldquo;What I learned&rdquo; notes, or
+            reopen any attempt to restore everything.
           </p>
         </div>
         <Link to="/problems" className="btn">
@@ -165,17 +185,27 @@ export default function HistoryPage() {
 
       {/* Filters */}
       <div className="history-filters panel">
-        <div className="filter-bar" style={{ marginBottom: 0 }}>
-          {STATUS_OPTIONS.map((opt) => (
-            <button
-              key={opt.key}
-              type="button"
-              className={`filter-tab ${statusFilter === opt.key ? 'active' : ''}`}
-              onClick={() => setStatusFilter(opt.key)}
-            >
-              {opt.label}
-            </button>
-          ))}
+        <div className="history-filter-top">
+          <div className="filter-bar" style={{ marginBottom: 0 }}>
+            {STATUS_OPTIONS.map((opt) => (
+              <button
+                key={opt.key}
+                type="button"
+                className={`filter-tab ${statusFilter === opt.key ? 'active' : ''}`}
+                onClick={() => setStatusFilter(opt.key)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            className={`filter-tab ${hasNotesOnly ? 'active' : ''}`}
+            onClick={() => setHasNotesOnly((prev) => !prev)}
+          >
+            With notes only
+          </button>
         </div>
 
         <div className="history-filter-inputs">
@@ -195,7 +225,7 @@ export default function HistoryPage() {
           <input
             type="text"
             className="input"
-            placeholder="Search by problem title, concept, or notes..."
+            placeholder='Search problems, concepts, or "What I learned" notes...'
             value={searchText}
             onChange={(e) => setSearchText(e.target.value)}
           />
@@ -220,8 +250,9 @@ export default function HistoryPage() {
       {!loading && !error && attempts.length === 0 && (
         <div className="panel empty-state">
           <p className="muted-text">
-            No matching attempts found yet. Open a problem and click Save,
-            Submit, or Dry run to record an attempt.
+            {hasNotesOnly
+              ? 'No attempts with "What I learned" notes match your filters yet.'
+              : 'No matching attempts found yet. Open a problem and write notes, Save, Submit, or Dry run to record an attempt.'}
           </p>
           <Link to="/problems" className="btn btn-primary">
             Open Problems
@@ -241,7 +272,7 @@ export default function HistoryPage() {
                       to={`/problems/${prob.slug}?attempt=${attempt._id}`}
                       className="problem-card-title history-title-link"
                     >
-                      {prob.title}
+                      {renderHighlightedText(prob.title, searchText)}
                     </Link>
                     <span className={`badge ${getStatusBadgeClass(attempt.status)}`}>
                       {formatStatusLabel(attempt.status)}
@@ -269,7 +300,12 @@ export default function HistoryPage() {
                   </div>
 
                   {attempt.notes && (
-                    <div className="history-notes-preview">{attempt.notes}</div>
+                    <div className="history-notes-box">
+                      <span className="history-notes-label">What I learned</span>
+                      <div className="history-notes-preview">
+                        {renderHighlightedText(attempt.notes, searchText)}
+                      </div>
+                    </div>
                   )}
                 </div>
 
