@@ -1,12 +1,13 @@
 import { verifyBundleInWorker } from './verifyInWorker.js';
 import { postAiWithProgress } from './streamAiRequest.js';
+import { authFetch } from './authFetch.js';
 
 function formatSeconds(ms) {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
 async function reloadProblem(slug) {
-  const res = await fetch(`/api/problems/${encodeURIComponent(slug)}`);
+  const res = await authFetch(`/api/problems/${encodeURIComponent(slug)}`);
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data.error || 'Could not reload updated problem.');
@@ -59,7 +60,7 @@ export async function runStage1(problem, { onProgress } = {}) {
   const mergedExamples =
     (problem.examples || []).length > 0 ? problem.examples : s1.examples;
 
-  const saveRes = await fetch(
+  const saveRes = await authFetch(
     `/api/problems/${encodeURIComponent(problem.slug)}/generated-tests`,
     {
       method: 'PUT',
@@ -138,7 +139,7 @@ export async function runStage2(problem, { onProgress } = {}) {
   });
 
   onProgress?.('Saving verified test suite and seed plan...');
-  const saveRes = await fetch(
+  const saveRes = await authFetch(
     `/api/problems/${encodeURIComponent(problem.slug)}/generated-tests`,
     {
       method: 'PUT',
@@ -209,7 +210,7 @@ export async function runLocalTierUpgrade(problem, { onProgress } = {}) {
   }
 
   onProgress?.('Saving upgraded test tiers...');
-  const saveRes = await fetch(
+  const saveRes = await authFetch(
     `/api/problems/${encodeURIComponent(problem.slug)}/generated-tests`,
     {
       method: 'PUT',
@@ -294,7 +295,7 @@ export async function runStage3(problem, { onProgress } = {}) {
   });
 
   onProgress?.('Saving hidden warm-up problem...');
-  const saveRes = await fetch(
+  const saveRes = await authFetch(
     `/api/problems/${encodeURIComponent(problem.slug)}/generated-tests`,
     {
       method: 'PUT',

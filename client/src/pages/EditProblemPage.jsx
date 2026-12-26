@@ -1,10 +1,13 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import ProblemForm from '../components/ProblemForm.jsx';
+import { useAuth } from '../context/AuthContext.jsx';
+import { authFetch } from '../utils/authFetch.js';
 
 export default function EditProblemPage() {
   const { slug } = useParams();
   const navigate = useNavigate();
+  const { user, loading: authLoading } = useAuth();
 
   const [problem, setProblem] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -13,16 +16,26 @@ export default function EditProblemPage() {
   const [submitError, setSubmitError] = useState(null);
 
   useEffect(() => {
+    if (authLoading) return;
+    if (!user) {
+      setLoading(false);
+      return;
+    }
+
     let cancelled = false;
 
     async function loadProblem() {
       setLoading(true);
       setLoadError(null);
       try {
-        const response = await fetch(`/api/problems/${encodeURIComponent(slug)}`);
-        const data = await response.json();
+        const response = await authFetch(
+          `/api/problems/${encodeURIComponent(slug)}`
+        );
+        const data = await response.json().catch(() => ({}));
         if (!response.ok) {
-          throw new Error(data.error || `Problem not found (HTTP ${response.status})`);
+          throw new Error(
+            data.error || `Problem not found (HTTP ${response.status})`
+          );
         }
         if (data.problem.source !== 'user') {
           throw new Error('Sample problems cannot be edited.');
@@ -45,20 +58,23 @@ export default function EditProblemPage() {
     return () => {
       cancelled = true;
     };
-  }, [slug]);
+  }, [slug, user, authLoading]);
 
   async function handleUpdate(payload) {
     setSubmitting(true);
     setSubmitError(null);
 
     try {
-      const response = await fetch(`/api/problems/${encodeURIComponent(slug)}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
+      const response = await authFetch(
+        `/api/problems/${encodeURIComponent(slug)}`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }
+      );
 
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
       if (!response.ok) {
         throw new Error(data.error || `Failed to update (HTTP ${response.status})`);
       }
@@ -71,11 +87,29 @@ export default function EditProblemPage() {
     }
   }
 
-  if (loading) {
+  if (authLoading || loading) {
     return (
       <section className="page-container">
         <div className="panel">
           <p className="muted-text">Loading problem...</p>
+        </div>
+      </section>
+    );
+  }
+
+  if (!user) {
+    return (
+      <section className="page-container">
+        <div className="panel empty-state">
+          <span className="eyebrow">Login Required</span>
+          <h1 className="page-title">Log in to edit your problem</h1>
+          <Link
+            to="/login"
+            state={{ from: `/problems/${slug}/edit` }}
+            className="btn btn-primary"
+          >
+            Log in
+          </Link>
         </div>
       </section>
     );

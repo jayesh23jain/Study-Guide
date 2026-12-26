@@ -1,0 +1,81 @@
+import mongoose from 'mongoose';
+
+/**
+ * Stores a user's private attempt on a problem.
+ * One active attempt (`isActive: true`) is kept per (user, problem) and updated
+ * on Save, Submit, and Dry run. Clicking "Start Fresh" archives the previous
+ * active attempt (`isActive: false`) and creates a new active attempt.
+ */
+const attemptSchema = new mongoose.Schema(
+  {
+    user: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      required: true,
+      index: true,
+    },
+    problem: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Problem',
+      required: true,
+      index: true,
+    },
+    code: {
+      type: String,
+      default: '',
+    },
+    // Once "passed" is reached on full tests, server rules keep it "passed"
+    // even if a later Submit fails. "Examples only" submits never become "passed".
+    status: {
+      type: String,
+      enum: ['in_progress', 'passed', 'failed'],
+      default: 'in_progress',
+    },
+    passedTests: {
+      type: Number,
+      default: 0,
+    },
+    totalTests: {
+      type: Number,
+      default: 0,
+    },
+    // Reserved for Phase 5 ("What I learned" notes)
+    notes: {
+      type: String,
+      default: '',
+    },
+    // Reserved for Phase 6 / 7 (Hint-only AI & easier problem fallback)
+    hintsUsed: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    // Saved Test Input / Dry Run input snapshot ({ rawInputs, freeformArgsText })
+    dryRunInput: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
+    // Reserved for Phase 8 (Explanation after success)
+    explanationViewed: {
+      type: Boolean,
+      default: false,
+    },
+    isActive: {
+      type: Boolean,
+      default: true,
+      index: true,
+    },
+    date: {
+      type: Date,
+      default: Date.now,
+    },
+  },
+  { timestamps: true }
+);
+
+attemptSchema.index({ user: 1, problem: 1, isActive: 1 });
+attemptSchema.index({ user: 1, date: -1 });
+
+const Attempt = mongoose.model('Attempt', attemptSchema);
+
+export default Attempt;

@@ -1,8 +1,11 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import ProblemForm from '../components/ProblemForm.jsx';
+import { useAuth } from '../context/AuthContext.jsx';
+import { authFetch } from '../utils/authFetch.js';
 
 export default function AddProblemPage() {
+  const { user, loading: authLoading } = useAuth();
   const navigate = useNavigate();
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState(null);
@@ -12,13 +15,13 @@ export default function AddProblemPage() {
     setError(null);
 
     try {
-      const response = await fetch('/api/problems', {
+      const response = await authFetch('/api/problems', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
 
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
       if (!response.ok) {
         throw new Error(data.error || `Failed to save (HTTP ${response.status})`);
       }
@@ -29,6 +32,46 @@ export default function AddProblemPage() {
     } finally {
       setSubmitting(false);
     }
+  }
+
+  if (authLoading) {
+    return (
+      <section className="page-container">
+        <div className="panel">
+          <p className="muted-text">Checking session...</p>
+        </div>
+      </section>
+    );
+  }
+
+  if (!user) {
+    return (
+      <section className="page-container">
+        <div className="panel empty-state">
+          <span className="eyebrow">Login Required</span>
+          <h1 className="page-title">Log in to add private problems</h1>
+          <p className="page-subtitle">
+            User-created problems are private to your account.
+          </p>
+          <div className="badge-row">
+            <Link
+              to="/login"
+              state={{ from: '/problems/new' }}
+              className="btn btn-primary"
+            >
+              Log in
+            </Link>
+            <Link
+              to="/signup"
+              state={{ from: '/problems/new' }}
+              className="btn-secondary"
+            >
+              Sign up
+            </Link>
+          </div>
+        </div>
+      </section>
+    );
   }
 
   return (

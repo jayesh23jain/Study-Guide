@@ -7,15 +7,18 @@ import {
   saveGeneratedTests,
   deleteProblem,
 } from '../controllers/problemController.js';
+import { optionalAuth, requireAuth } from '../middleware/authMiddleware.js';
 
 const router = Router();
 
 // Mounted at /api/problems in app.js
-router.get('/', listProblems);
-router.post('/', createProblem);
-router.get('/:slug', getProblemBySlug);
-router.put('/:slug', updateProblem);
-router.delete('/:slug', deleteProblem);
-router.put('/:slug/generated-tests', saveGeneratedTests);
+// Reads use optionalAuth (public samples + private user problems when logged in).
+// Mutations require login and verify ownership in problemController.
+router.get('/', optionalAuth, listProblems);
+router.post('/', requireAuth, createProblem);
+router.get('/:slug', optionalAuth, getProblemBySlug);
+router.put('/:slug', requireAuth, updateProblem);
+router.delete('/:slug', requireAuth, deleteProblem);
+router.put('/:slug/generated-tests', requireAuth, saveGeneratedTests);
 
 export default router;

@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Outlet } from 'react-router-dom';
 import Navbar from '../components/Navbar.jsx';
+import SessionExpiredModal from '../components/SessionExpiredModal.jsx';
 
 export default function AppLayout() {
   const [health, setHealth] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
-  // Fetch /api/health once in the layout so both the Navbar and child pages share the result.
   const checkHealth = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -36,13 +36,15 @@ export default function AppLayout() {
       <Navbar loading={loading} health={health} error={error} />
 
       <main className="main-content">
-        {/* Outlet renders the active route and shares health state via context */}
         <Outlet context={{ health, loading, error, checkHealth }} />
       </main>
 
+      {/* Non-destructive re-login modal keeps Monaco Editor state intact if JWT expires */}
+      <SessionExpiredModal />
+
       <footer className="status-bar">
         <span>
-          <span className="status-bar-accent">Phase 3</span> · Dry Run
+          <span className="status-bar-accent">Phase 4</span> · Auth &amp; History
         </span>
         <span>
           JS (v1) · MongoDB:{' '}

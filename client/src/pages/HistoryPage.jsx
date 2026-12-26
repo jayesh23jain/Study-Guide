@@ -1,0 +1,299 @@
+import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { useAuth } from '../context/AuthContext.jsx';
+import { authFetch } from '../utils/authFetch.js';
+
+const STATUS_OPTIONS = [
+  { key: 'all', label: 'All Statuses' },
+  { key: 'passed', label: 'Passed' },
+  { key: 'failed', label: 'Failed' },
+  { key: 'in_progress', label: 'In Progress' },
+];
+
+const DIFFICULTY_OPTIONS = ['All', 'Easy', 'Medium', 'Hard'];
+
+function formatStatusLabel(status) {
+  if (status === 'passed') return 'Passed';
+  if (status === 'failed') return 'Failed';
+  return 'In Progress';
+}
+
+function getStatusBadgeClass(status) {
+  if (status === 'passed') return 'badge-diff-easy';
+  if (status === 'failed') return 'badge-diff-hard';
+  return 'badge-diff-medium';
+}
+
+function formatDateTime(value) {
+  if (!value) return '';
+  try {
+    return new Date(value).toLocaleString();
+  } catch {
+    return String(value);
+  }
+}
+
+export default function HistoryPage() {
+  const { user, loading: authLoading } = useAuth();
+
+  const [attempts, setAttempts] = useState([]);
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [difficultyFilter, setDifficultyFilter] = useState('All');
+  const [searchText, setSearchText] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+  const [deletingId, setDeletingId] = useState(null);
+
+  useEffect(() => {
+    if (!user) {
+      setAttempts([]);
+      return;
+    }
+
+    let cancelled = false;
+
+    async function loadHistory() {
+      setLoading(true);
+      setError(null);
+      try {
+        const params = new URLSearchParams();
+        if (statusFilter !== 'all') params.set('status', statusFilter);
+        if (difficultyFilter !== 'All') params.set('difficulty', difficultyFilter);
+        if (searchText.trim()) params.set('search', searchText.trim());
+
+        const qs = params.toString();
+        const res = await authFetch(`/api/attempts${qs ? `?${qs}` : ''}`);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || `Failed to load history (HTTP ${res.status})`);
+        }
+        if (!cancelled) {
+          setAttempts(data.attempts || []);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err.message || 'Could not load attempt history.');
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }
+
+    loadHistory();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, statusFilter, difficultyFilter, searchText]);
+
+  async function handleDelete(attemptId) {
+    const confirmed = window.confirm('Delete this saved attempt from History?');
+    if (!confirmed) return;
+
+    setDeletingId(attemptId);
+    try {
+      const res = await authFetch(`/api/attempts/${encodeURIComponent(attemptId)}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `Delete failed (HTTP ${res.status})`);
+      }
+      setAttempts((prev) => prev.filter((a) => a._id !== attemptId));
+    } catch (err) {
+      setError(err.message || 'Could not delete attempt.');
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
+  if (authLoading) {
+    return (
+      <section className="page-container">
+        <div className="panel">
+          <p className="muted-text">Checking session...</p>
+        </div>
+      </section>
+    );
+  }
+
+  if (!user) {
+    return (
+      <section className="page-container">
+        <div className="panel empty-state">
+          <span className="eyebrow">Private History</span>
+          <h1 className="page-title">Log in to view your History</h1>
+          <p className="page-subtitle">
+            Your saved attempts, code, dry-run inputs, and progress are private
+            to your account.
+          </p>
+          <div className="badge-row">
+            <Link
+              to="/login"
+              state={{ from: '/history' }}
+              className="btn btn-primary"
+            >
+              Log in
+            </Link>
+            <Link
+              to="/signup"
+              state={{ from: '/history' }}
+              className="btn-secondary"
+            >
+              Create account
+            </Link>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <section className="page-container">
+      <div className="page-header-row">
+        <div>
+          <span className="eyebrow">Private Attempts</span>
+          <h1 className="page-title">History</h1>
+          <p className="page-subtitle">
+            Reopen any attempt to restore your exact code, test/dry-run input,
+            status, and saved metadata.
+          </p>
+        </div>
+        <Link to="/problems" className="btn">
+          Browse Problems
+        </Link>
+      </div>
+
+      {/* Filters */}
+      <div className="history-filters panel">
+        <div className="filter-bar" style={{ marginBottom: 0 }}>
+          {STATUS_OPTIONS.map((opt) => (
+            <button
+              key={opt.key}
+              type="button"
+              className={`filter-tab ${statusFilter === opt.key ? 'active' : ''}`}
+              onClick={() => setStatusFilter(opt.key)}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="history-filter-inputs">
+          <select
+            className="input history-select"
+            aria-label="Filter by difficulty"
+            value={difficultyFilter}
+            onChange={(e) => setDifficultyFilter(e.target.value)}
+          >
+            {DIFFICULTY_OPTIONS.map((diff) => (
+              <option key={diff} value={diff}>
+                {diff === 'All' ? 'All Difficulties' : diff}
+              </option>
+            ))}
+          </select>
+
+          <input
+            type="text"
+            className="input"
+            placeholder="Search by problem title, concept, or notes..."
+            value={searchText}
+            onChange={(e) => setSearchText(e.target.value)}
+          />
+        </div>
+      </div>
+
+      {loading && (
+        <div className="panel">
+          <p className="muted-text">Loading your attempts...</p>
+        </div>
+      )}
+
+      {!loading && error && (
+        <div className="panel">
+          <div className="status-banner error">
+            <span className="status-dot err" />
+            <span>{error}</span>
+          </div>
+        </div>
+      )}
+
+      {!loading && !error && attempts.length === 0 && (
+        <div className="panel empty-state">
+          <p className="muted-text">
+            No matching attempts found yet. Open a problem and click Save,
+            Submit, or Dry run to record an attempt.
+          </p>
+          <Link to="/problems" className="btn btn-primary">
+            Open Problems
+          </Link>
+        </div>
+      )}
+
+      {!loading && !error && attempts.length > 0 && (
+        <div className="problem-list">
+          {attempts.map((attempt) => {
+            const prob = attempt.problem;
+            return (
+              <div key={attempt._id} className="history-card">
+                <div className="history-card-main">
+                  <div className="problem-card-title-row">
+                    <Link
+                      to={`/problems/${prob.slug}?attempt=${attempt._id}`}
+                      className="problem-card-title history-title-link"
+                    >
+                      {prob.title}
+                    </Link>
+                    <span className={`badge ${getStatusBadgeClass(attempt.status)}`}>
+                      {formatStatusLabel(attempt.status)}
+                    </span>
+                    <span
+                      className={`badge badge-diff-${prob.difficulty.toLowerCase()}`}
+                    >
+                      {prob.difficulty}
+                    </span>
+                    {attempt.isActive && (
+                      <span className="badge badge-size">Active</span>
+                    )}
+                  </div>
+
+                  <div className="history-meta-row">
+                    <span>{formatDateTime(attempt.date || attempt.updatedAt)}</span>
+                    {attempt.totalTests > 0 && (
+                      <span>
+                        Tests: {attempt.passedTests}/{attempt.totalTests}
+                      </span>
+                    )}
+                    <span>Hints: {attempt.hintsUsed || 0}</span>
+                    {attempt.dryRunInput && <span>Dry run input saved</span>}
+                    {attempt.explanationViewed && <span>Explanation viewed</span>}
+                  </div>
+
+                  {attempt.notes && (
+                    <div className="history-notes-preview">{attempt.notes}</div>
+                  )}
+                </div>
+
+                <div className="history-card-actions">
+                  <Link
+                    to={`/problems/${prob.slug}?attempt=${attempt._id}`}
+                    className="btn"
+                  >
+                    Reopen &rarr;
+                  </Link>
+                  <button
+                    type="button"
+                    className="btn-danger"
+                    disabled={deletingId === attempt._id}
+                    onClick={() => handleDelete(attempt._id)}
+                  >
+                    {deletingId === attempt._id ? '...' : 'Delete'}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}

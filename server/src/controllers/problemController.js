@@ -1,7 +1,17 @@
 import Problem, { PARAM_TYPES } from '../models/Problem.js';
+import Attempt from '../models/Attempt.js';
 
 const ALLOWED_DIFFICULTIES = ['Easy', 'Medium', 'Hard'];
 const JS_IDENTIFIER_RE = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/;
+
+function isOwnedByUser(problem, userId) {
+  return Boolean(
+    problem &&
+      userId &&
+      problem.owner &&
+      String(problem.owner) === String(userId)
+  );
+}
 
 // Turn a title like "Two Sum!" into a URL-safe slug like "two-sum".
 function slugifyTitle(title) {
@@ -218,15 +228,30 @@ function serializeForComparison(value) {
 
 /**
  * GET /api/problems
- * Lists all visible problems (hiding easier fallback problems until Phase 7).
- * Optional query: ?source=sample or ?source=user
+ * Lists visible problems (hiding easier fallback problems until Phase 7):
+ * - Samples (source: "sample") are visible to everyone.
+ * - User problems (source: "user") are strictly private to their owner.
  */
 export async function listProblems(req, res, next) {
   try {
+    const requestedSource = req.query.source;
     const filter = { isEasierProblem: false };
 
-    if (req.query.source === 'sample' || req.query.source === 'user') {
-      filter.source = req.query.source;
+    if (requestedSource === 'sample') {
+      filter.source = 'sample';
+    } else if (requestedSource === 'user') {
+      if (!req.user) {
+        return res.json({ problems: [] });
+      }
+      filter.source = 'user';
+      filter.owner = req.user._id;
+    } else if (req.user) {
+      filter.$or = [
+        { source: 'sample' },
+        { source: 'user', owner: req.user._id },
+      ];
+    } else {
+      filter.source = 'sample';
     }
 
     const problems = await Problem.find(filter)
@@ -246,10 +271,7 @@ export async function listProblems(req, res, next) {
 /**
  * GET /api/problems/:slug
  * Fetches one problem for the editor and browser Web Worker runner.
- * Per AGENTS.md, referenceSolution may reach the browser so custom-input
- * expected outputs run ONLY in a browser Web Worker (never on the server).
- * Note: easierProblem is populated ONLY with verification status (never title/statement)
- * so easier problems stay hidden until Phase 7 offers them.
+ * Enforces privacy: another user's private problem returns 404.
  */
 export async function getProblemBySlug(req, res, next) {
   try {
@@ -259,6 +281,13 @@ export async function getProblemBySlug(req, res, next) {
       .lean();
 
     if (!problem) {
+      return res.status(404).json({ error: `Problem "${slug}" not found.` });
+    }
+
+    if (
+      problem.source === 'user' &&
+      !isOwnedByUser(problem, req.user?._id)
+    ) {
       return res.status(404).json({ error: `Problem "${slug}" not found.` });
     }
 
@@ -329,6 +358,7 @@ export async function createProblem(req, res, next) {
       tests: examples,
       slug,
       source: 'user',
+      owner: req.user._id,
       isEasierProblem: false,
       easierProblem: null,
       verificationStatus: 'unverified',
@@ -370,6 +400,12 @@ export async function updateProblem(req, res, next) {
       return res
         .status(403)
         .json({ error: 'Sample problems cannot be edited.' });
+    }
+
+    if (!isOwnedByUser(existing, req.user._id)) {
+      return res
+        .status(403)
+        .json({ error: 'You do not have permission to edit this problem.' });
     }
 
     const { data, error } = validateUserProblemBody(req.body);
@@ -440,6 +476,12 @@ export async function saveGeneratedTests(req, res, next) {
     if (existing.source !== 'user') {
       return res.status(403).json({
         error: 'Generated tests apply to user problems only.',
+      });
+    }
+
+    if (!isOwnedByUser(existing, req.user._id)) {
+      return res.status(403).json({
+        error: 'You do not have permission to update this problem.',
       });
     }
 
@@ -558,6 +600,7 @@ export async function saveGeneratedTests(req, res, next) {
           statement: String(easierPayload.statement).trim(),
           difficulty: 'Easy',
           source: 'user',
+          owner: req.user._id,
           isEasierProblem: true,
           easierProblem: null,
           concepts: Array.isArray(easierPayload.concepts)
@@ -632,14 +675,24 @@ export async function deleteProblem(req, res, next) {
         .json({ error: 'Sample problems cannot be deleted.' });
     }
 
+    if (!isOwnedByUser(existing, req.user._id)) {
+      return res
+        .status(403)
+        .json({ error: 'You do not have permission to delete this problem.' });
+    }
+
+    const idsToClean = [existing._id];
     if (existing.easierProblem) {
+      idsToClean.push(existing.easierProblem);
       await Problem.deleteOne({
         _id: existing.easierProblem,
         source: 'user',
+        owner: req.user._id,
         isEasierProblem: true,
       });
     }
 
+    await Attempt.deleteMany({ problem: { $in: idsToClean } });
     await Problem.deleteOne({ _id: existing._id });
 
     res.json({ deleted: true, slug: existing.slug });

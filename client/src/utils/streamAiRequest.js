@@ -1,9 +1,11 @@
+import { authFetch } from './authFetch.js';
+
 /**
- * Calls a streaming AI endpoint (Accept: application/x-ndjson) so the UI can
- * display live retry and fallback progress (e.g. 503/429 backoff updates).
+ * Calls a streaming AI endpoint (Accept: application/x-ndjson) with JWT auth
+ * so the UI displays live retry and fallback progress.
  */
 export async function postAiWithProgress(url, body, { onProgress } = {}) {
-  const response = await fetch(url, {
+  const response = await authFetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -14,7 +16,6 @@ export async function postAiWithProgress(url, body, { onProgress } = {}) {
 
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
 
-  // If the server returned a regular JSON response (e.g. 400 validation error)
   if (!contentType.includes('application/x-ndjson') || !response.body) {
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {

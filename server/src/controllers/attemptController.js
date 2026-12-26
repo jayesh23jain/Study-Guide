@@ -1,0 +1,307 @@
+import mongoose from 'mongoose';
+import Attempt from '../models/Attempt.js';
+import Problem from '../models/Problem.js';
+
+const ALLOWED_STATUSES = new Set(['in_progress', 'passed', 'failed']);
+
+function userCanAccessProblem(problem, userId) {
+  if (!problem) return false;
+  if (problem.source === 'sample') return true;
+  return Boolean(problem.owner && String(problem.owner) === String(userId));
+}
+
+function problemHasFullTests(problem) {
+  const hasSeedTests = (problem.seedTests?.length || 0) > 0;
+  const hasNonExampleTests = (problem.tests || []).some((t) => !t.isExample);
+  return hasSeedTests || hasNonExampleTests;
+}
+
+/**
+ * POST /api/attempts/save
+ * Keeps ONE active attempt per (user, problem) and updates it on Save, Submit,
+ * and Dry run.
+ * Rules enforced strictly on the server:
+ * 1. "Examples only" submits are NEVER saved as "passed".
+ * 2. Once an attempt reaches "passed", keep "passed" even if a later Submit fails.
+ */
+export async function saveAttempt(req, res, next) {
+  try {
+    const {
+      problemSlug,
+      attemptId,
+      code,
+      status,
+      passedTests,
+      totalTests,
+      dryRunInput,
+      notes,
+      hintsUsed,
+      explanationViewed,
+      examplesOnly = false,
+    } = req.body || {};
+
+    const slug = String(problemSlug || '').toLowerCase().trim();
+    if (!slug) {
+      return res.status(400).json({ error: 'problemSlug is required.' });
+    }
+
+    const problem = await Problem.findOne({ slug });
+    if (!userCanAccessProblem(problem, req.user._id)) {
+      return res.status(404).json({ error: `Problem "${slug}" not found.` });
+    }
+
+    // Locate target attempt: explicit attemptId (e.g. reopened from History) or active attempt
+    let attempt = null;
+    if (attemptId && mongoose.Types.ObjectId.isValid(attemptId)) {
+      attempt = await Attempt.findOne({
+        _id: attemptId,
+        user: req.user._id,
+        problem: problem._id,
+      });
+    }
+    if (!attempt) {
+      attempt = await Attempt.findOne({
+        user: req.user._id,
+        problem: problem._id,
+        isActive: true,
+      }).sort({ updatedAt: -1 });
+    }
+
+    let requestedStatus = ALLOWED_STATUSES.has(status) ? status : null;
+    let examplesOnlyDowngraded = false;
+
+    // Rule 1: Never mark "examples only" results as "passed"
+    if (
+      requestedStatus === 'passed' &&
+      (Boolean(examplesOnly) || !problemHasFullTests(problem))
+    ) {
+      requestedStatus = 'in_progress';
+      examplesOnlyDowngraded = true;
+    }
+
+    // Rule 2: Once "passed" is reached, keep "passed" even if a later Submit fails
+    let finalStatus = attempt?.status || 'in_progress';
+    if (finalStatus !== 'passed' && requestedStatus) {
+      finalStatus = requestedStatus;
+    }
+
+    if (!attempt) {
+      attempt = await Attempt.create({
+        user: req.user._id,
+        problem: problem._id,
+        code: typeof code === 'string' ? code : problem.starterCode || '',
+        status: finalStatus,
+        passedTests: Number.isFinite(passedTests) ? passedTests : 0,
+        totalTests: Number.isFinite(totalTests) ? totalTests : 0,
+        dryRunInput: dryRunInput !== undefined ? dryRunInput : null,
+        notes: typeof notes === 'string' ? notes : '',
+        hintsUsed:
+          typeof hintsUsed === 'number' && hintsUsed >= 0 ? hintsUsed : 0,
+        explanationViewed: Boolean(explanationViewed),
+        isActive: true,
+        date: new Date(),
+      });
+    } else {
+      if (typeof code === 'string') attempt.code = code;
+      attempt.status = finalStatus;
+      if (Number.isFinite(passedTests)) attempt.passedTests = passedTests;
+      if (Number.isFinite(totalTests)) attempt.totalTests = totalTests;
+      if (dryRunInput !== undefined) {
+        attempt.dryRunInput = dryRunInput;
+        attempt.markModified('dryRunInput');
+      }
+      if (typeof notes === 'string') attempt.notes = notes;
+      if (typeof hintsUsed === 'number' && hintsUsed >= 0) {
+        attempt.hintsUsed = Math.max(attempt.hintsUsed || 0, hintsUsed);
+      }
+      if (explanationViewed === true) {
+        attempt.explanationViewed = true;
+      }
+      attempt.date = new Date();
+      await attempt.save();
+    }
+
+    res.json({
+      attempt,
+      examplesOnlyDowngraded,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/attempts/start-fresh
+ * Archives any current active attempt for (user, problem) so it stays in History,
+ * and creates a brand-new active attempt initialized with starterCode.
+ */
+export async function startFreshAttempt(req, res, next) {
+  try {
+    const slug = String(req.body?.problemSlug || '').toLowerCase().trim();
+    if (!slug) {
+      return res.status(400).json({ error: 'problemSlug is required.' });
+    }
+
+    const problem = await Problem.findOne({ slug });
+    if (!userCanAccessProblem(problem, req.user._id)) {
+      return res.status(404).json({ error: `Problem "${slug}" not found.` });
+    }
+
+    await Attempt.updateMany(
+      { user: req.user._id, problem: problem._id, isActive: true },
+      { $set: { isActive: false } }
+    );
+
+    const created = await Attempt.create({
+      user: req.user._id,
+      problem: problem._id,
+      code: problem.starterCode || '',
+      status: 'in_progress',
+      passedTests: 0,
+      totalTests: 0,
+      notes: '',
+      hintsUsed: 0,
+      dryRunInput: null,
+      explanationViewed: false,
+      isActive: true,
+      date: new Date(),
+    });
+
+    res.status(201).json({ attempt: created });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * GET /api/attempts/active/:slug
+ * Returns the logged-in user's current active attempt for a problem (or null).
+ */
+export async function getActiveAttempt(req, res, next) {
+  try {
+    const slug = String(req.params.slug || '').toLowerCase().trim();
+    const problem = await Problem.findOne({ slug }).lean();
+
+    if (!userCanAccessProblem(problem, req.user._id)) {
+      return res.status(404).json({ error: `Problem "${slug}" not found.` });
+    }
+
+    const attempt = await Attempt.findOne({
+      user: req.user._id,
+      problem: problem._id,
+      isActive: true,
+    })
+      .sort({ updatedAt: -1 })
+      .lean();
+
+    res.json({ attempt: attempt || null });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * GET /api/attempts
+ * Lists ONLY the logged-in user's private attempts with optional filters:
+ * ?status=passed|failed|in_progress
+ * ?difficulty=Easy|Medium|Hard
+ * ?search=keyword (matches problem title, concepts, or notes)
+ */
+export async function listAttempts(req, res, next) {
+  try {
+    const query = { user: req.user._id };
+
+    if (ALLOWED_STATUSES.has(req.query.status)) {
+      query.status = req.query.status;
+    }
+
+    const difficultyFilter = String(req.query.difficulty || '').trim();
+    const searchFilter = String(req.query.search || '').trim().toLowerCase();
+
+    const attempts = await Attempt.find(query)
+      .populate('problem', 'slug title difficulty source concepts')
+      .sort({ date: -1, updatedAt: -1 })
+      .lean();
+
+    const filtered = attempts.filter((item) => {
+      if (!item.problem) return false;
+      if (
+        difficultyFilter &&
+        ['Easy', 'Medium', 'Hard'].includes(difficultyFilter) &&
+        item.problem.difficulty !== difficultyFilter
+      ) {
+        return false;
+      }
+      if (searchFilter) {
+        const haystack = [
+          item.problem.title || '',
+          ...(item.problem.concepts || []),
+          item.notes || '',
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(searchFilter)) return false;
+      }
+      return true;
+    });
+
+    res.json({ attempts: filtered });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * GET /api/attempts/:id
+ * Returns one private attempt belonging to req.user._id so reopening restores
+ * everything (code, status, dryRunInput, notes, hintsUsed, explanationViewed, date).
+ */
+export async function getAttemptById(req, res, next) {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(404).json({ error: 'Attempt not found.' });
+    }
+
+    const attempt = await Attempt.findOne({
+      _id: id,
+      user: req.user._id,
+    })
+      .populate('problem', 'slug title difficulty source')
+      .lean();
+
+    if (!attempt || !attempt.problem) {
+      return res.status(404).json({ error: 'Attempt not found.' });
+    }
+
+    res.json({ attempt });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * DELETE /api/attempts/:id
+ * Deletes one private attempt belonging to req.user._id.
+ */
+export async function deleteAttempt(req, res, next) {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(404).json({ error: 'Attempt not found.' });
+    }
+
+    const deleted = await Attempt.findOneAndDelete({
+      _id: id,
+      user: req.user._id,
+    });
+
+    if (!deleted) {
+      return res.status(404).json({ error: 'Attempt not found.' });
+    }
+
+    res.json({ deleted: true, id });
+  } catch (error) {
+    next(error);
+  }
+}

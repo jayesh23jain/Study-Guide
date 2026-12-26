@@ -108,6 +108,13 @@ const problemSchema = new mongoose.Schema(
       required: true,
       default: 'user',
     },
+    // Owner of a private user problem (null for shared sample problems).
+    owner: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true,
+    },
     // AI-filled fields are optional for user problems in Phase 1 (filled in Phase 2B).
     functionName: {
       type: String,

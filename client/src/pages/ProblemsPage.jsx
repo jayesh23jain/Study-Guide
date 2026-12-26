@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { useAuth } from '../context/AuthContext.jsx';
+import { authFetch } from '../utils/authFetch.js';
 
 const FILTERS = [
   { key: 'all', label: 'All' },
@@ -8,6 +10,7 @@ const FILTERS = [
 ];
 
 export default function ProblemsPage() {
+  const { user, loading: authLoading } = useAuth();
   const [problems, setProblems] = useState([]);
   const [filter, setFilter] = useState('all');
   const [loading, setLoading] = useState(true);
@@ -15,6 +18,7 @@ export default function ProblemsPage() {
   const [deletingSlug, setDeletingSlug] = useState(null);
 
   useEffect(() => {
+    if (authLoading) return;
     let cancelled = false;
 
     async function loadProblems() {
@@ -22,7 +26,7 @@ export default function ProblemsPage() {
       setError(null);
       try {
         const query = filter === 'all' ? '' : `?source=${filter}`;
-        const response = await fetch(`/api/problems${query}`);
+        const response = await authFetch(`/api/problems${query}`);
         if (!response.ok) {
           throw new Error(`Failed to load problems (HTTP ${response.status})`);
         }
@@ -45,21 +49,21 @@ export default function ProblemsPage() {
     return () => {
       cancelled = true;
     };
-  }, [filter]);
+  }, [filter, user, authLoading]);
 
   async function handleDelete(event, problem) {
     event.preventDefault();
     event.stopPropagation();
 
     const confirmed = window.confirm(
-      `Delete "${problem.title}"? This will also remove its generated tests and hidden warm-up problem.`
+      `Delete "${problem.title}"? This will also remove its generated tests, hidden warm-up problem, and saved attempts.`
     );
     if (!confirmed) return;
 
     setDeletingSlug(problem.slug);
     setError(null);
     try {
-      const response = await fetch(
+      const response = await authFetch(
         `/api/problems/${encodeURIComponent(problem.slug)}`,
         { method: 'DELETE' }
       );
@@ -82,8 +86,9 @@ export default function ProblemsPage() {
           <span className="eyebrow">Practice Library</span>
           <h1 className="page-title">Problems</h1>
           <p className="page-subtitle">
-            Add your own coding questions to practice, or open one of the 3
-            seeded samples.
+            {user
+              ? 'Your private problems and the 3 seeded samples.'
+              : 'Log in to add private problems and save attempts, or practice the 3 seeded samples.'}
           </p>
         </div>
 
@@ -125,13 +130,21 @@ export default function ProblemsPage() {
       {!loading && !error && problems.length === 0 && (
         <div className="panel empty-state">
           <p className="muted-text">
-            {filter === 'user'
-              ? 'You have not added any problems yet.'
-              : 'No problems found. Run the seed script or add your own problem.'}
+            {filter === 'user' && !user
+              ? 'Log in to view and manage your private problems.'
+              : filter === 'user'
+                ? 'You have not added any problems yet.'
+                : 'No problems found. Run the seed script or add your own problem.'}
           </p>
-          <Link to="/problems/new" className="btn btn-primary">
-            + Add Your First Problem
-          </Link>
+          {filter === 'user' && !user ? (
+            <Link to="/login" state={{ from: '/problems' }} className="btn btn-primary">
+              Log in
+            </Link>
+          ) : (
+            <Link to="/problems/new" className="btn btn-primary">
+              + Add Your First Problem
+            </Link>
+          )}
         </div>
       )}
 

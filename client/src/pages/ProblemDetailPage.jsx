@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import CodeEditor from '../components/CodeEditor.jsx';
 import TestInputPanel from '../components/TestInputPanel.jsx';
 import ResultPanel from '../components/ResultPanel.jsx';
@@ -7,6 +7,8 @@ import DryRunPlayer, {
   DryRunControlsBar,
   DryRunInspector,
 } from '../components/DryRunPlayer.jsx';
+import { useAuth } from '../context/AuthContext.jsx';
+import { authFetch } from '../utils/authFetch.js';
 import {
   formatParamForInput,
   getDefaultInputText,
@@ -70,13 +72,24 @@ const INITIAL_STAGES = {
 
 export default function ProblemDetailPage() {
   const { slug } = useParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const attemptIdFromQuery = searchParams.get('attempt') || '';
   const navigate = useNavigate();
+  const { user, loading: authLoading, sessionExpired } = useAuth();
+  const loadedKeyRef = useRef('');
 
   const [problem, setProblem] = useState(null);
   const [code, setCode] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [deleting, setDeleting] = useState(false);
+
+  // Phase 4 active/restored attempt state (one active attempt per problem)
+  const [activeAttempt, setActiveAttempt] = useState(null);
+  const [restoredFromHistory, setRestoredFromHistory] = useState(false);
+  const [attemptNotice, setAttemptNotice] = useState('');
+  const [savingAttempt, setSavingAttempt] = useState(false);
+  const activeAttemptIdRef = useRef(null);
 
   // Runner & input state
   const [rawInputs, setRawInputs] = useState({});
@@ -322,7 +335,120 @@ export default function ProblemDetailPage() {
     [applyProblemUpdate]
   );
 
+  const persistAttempt = useCallback(
+    async ({
+      status = null,
+      passedTests,
+      totalTests,
+      examplesOnly = false,
+      codeValue = code,
+      rawInputsValue = rawInputs,
+      freeformValue = freeformArgsText,
+      showSavedToast = false,
+    } = {}) => {
+      if (!user || !problem) return null;
+
+      setSavingAttempt(true);
+      try {
+        const res = await authFetch('/api/attempts/save', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            problemSlug: problem.slug,
+            attemptId: activeAttemptIdRef.current || undefined,
+            code: codeValue,
+            status: status || undefined,
+            passedTests,
+            totalTests,
+            dryRunInput: {
+              rawInputs: rawInputsValue,
+              freeformArgsText: freeformValue,
+            },
+            examplesOnly,
+          }),
+        });
+
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          // On 401 expired session, authFetch pops up SessionExpiredModal while
+          // keeping the user's code completely intact in Monaco Editor!
+          return null;
+        }
+
+        if (data.attempt) {
+          activeAttemptIdRef.current = data.attempt._id;
+          setActiveAttempt(data.attempt);
+          if (data.examplesOnlyDowngraded) {
+            setAttemptNotice(
+              'Examples only — saved as In Progress (not marked Passed until full tests run).'
+            );
+          } else if (showSavedToast) {
+            setAttemptNotice('Attempt saved.');
+          }
+        }
+        return data.attempt || null;
+      } catch {
+        return null;
+      } finally {
+        setSavingAttempt(false);
+      }
+    },
+    [user, problem, code, rawInputs, freeformArgsText]
+  );
+
+  async function handleStartFresh() {
+    if (!problem) return;
+
+    const resetInputs = buildInitialParamInputs(problem);
+    setCode(problem.starterCode || '');
+    lastStarterRef.current = problem.starterCode || '';
+    setRawInputs(resetInputs);
+    setFreeformArgsText('');
+    setRunResult(null);
+    setSubmitResult(null);
+    setDryRunData(null);
+    setDryRunPhase('idle');
+    setDryRunStepIndex(0);
+    setDryRunMode(false);
+    setRestoredFromHistory(false);
+    setAttemptNotice('');
+
+    if (attemptIdFromQuery) {
+      setSearchParams({}, { replace: true });
+    }
+
+    if (!user) return;
+
+    setSavingAttempt(true);
+    try {
+      const res = await authFetch('/api/attempts/start-fresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ problemSlug: problem.slug }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.attempt) {
+        activeAttemptIdRef.current = data.attempt._id;
+        setActiveAttempt(data.attempt);
+        setAttemptNotice('Started a fresh attempt (previous attempt kept in History).');
+      }
+    } finally {
+      setSavingAttempt(false);
+    }
+  }
+
   useEffect(() => {
+    if (authLoading) return;
+    // Never reload/wipe editor code while a session-expired re-login modal is open
+    // or right after the user re-logs into the exact same problem!
+    const currentKey = `${slug}:${attemptIdFromQuery}`;
+    if (sessionExpired && loadedKeyRef.current === currentKey) {
+      return;
+    }
+    if (loadedKeyRef.current === currentKey && problem && !error) {
+      return;
+    }
+
     let cancelled = false;
     activeRunIdRef.current += 1;
 
@@ -340,61 +466,113 @@ export default function ProblemDetailPage() {
       setActiveMode(null);
       setBottomTab('input');
       setStages(INITIAL_STAGES);
+      setActiveAttempt(null);
+      activeAttemptIdRef.current = null;
+      setRestoredFromHistory(false);
+      setAttemptNotice('');
 
       try {
-        const response = await fetch(`/api/problems/${encodeURIComponent(slug)}`);
-        const data = await response.json();
+        const response = await authFetch(
+          `/api/problems/${encodeURIComponent(slug)}`
+        );
+        const data = await response.json().catch(() => ({}));
         if (!response.ok) {
-          throw new Error(data.error || `Problem not found (HTTP ${response.status})`);
+          throw new Error(
+            data.error || `Problem not found (HTTP ${response.status})`
+          );
         }
-        if (!cancelled) {
-          const loaded = data.problem;
-          setProblem(loaded);
-          setCode(loaded.starterCode || '');
-          lastStarterRef.current = loaded.starterCode || '';
-          setRawInputs(buildInitialParamInputs(loaded));
-          setFreeformArgsText('');
+        if (cancelled) return;
 
-          const hasRefAndSig =
-            Boolean(loaded.referenceSolution) &&
-            Boolean(loaded.functionName) &&
-            (loaded.params || []).length > 0;
-          const missingSeedTiers =
-            loaded.source === 'user' &&
-            hasRefAndSig &&
-            (loaded.seedTests || []).length === 0 &&
-            (loaded.tierWarnings || []).length === 0;
-          const canUpgradeWithoutAi =
-            loaded.source === 'user' &&
-            hasRefAndSig &&
-            (loaded.testsStale || missingSeedTiers);
-          const needsFullAi =
-            loaded.source === 'user' &&
-            !canUpgradeWithoutAi &&
-            (loaded.testsStale ||
-              loaded.totalTests === 0 ||
-              !loaded.referenceSolution);
-          const needsEasierOnly =
-            !canUpgradeWithoutAi &&
-            !needsFullAi &&
-            loaded.source === 'user' &&
-            !loaded.isEasierProblem &&
-            loaded.easierProblemStatus === 'none';
+        const loaded = data.problem;
+        setProblem(loaded);
+        lastStarterRef.current = loaded.starterCode || '';
+        let initialCode = loaded.starterCode || '';
+        let initialInputs = buildInitialParamInputs(loaded);
+        let initialFreeform = '';
 
-          const triggerKey = `${loaded.slug}:${loaded.testsStale}:${loaded.totalTests}:${(loaded.seedTests || []).length}:${loaded.easierProblemStatus}`;
-          if (canUpgradeWithoutAi && autoTriggeredKeyRef.current !== triggerKey) {
-            autoTriggeredKeyRef.current = triggerKey;
-            runStagedPipeline(loaded, { fromStage: 2 });
-          } else if (needsFullAi && autoTriggeredKeyRef.current !== triggerKey) {
-            autoTriggeredKeyRef.current = triggerKey;
-            runStagedPipeline(loaded, { fromStage: 1 });
-          } else if (
-            needsEasierOnly &&
-            autoTriggeredKeyRef.current !== triggerKey
-          ) {
-            autoTriggeredKeyRef.current = triggerKey;
-            runStagedPipeline(loaded, { fromStage: 3 });
+        // Restore reopened attempt (?attempt=<id>) OR current active attempt when logged in
+        if (user) {
+          const attemptUrl = attemptIdFromQuery
+            ? `/api/attempts/${encodeURIComponent(attemptIdFromQuery)}`
+            : `/api/attempts/active/${encodeURIComponent(loaded.slug)}`;
+          try {
+            const attRes = await authFetch(attemptUrl);
+            if (attRes.ok) {
+              const attData = await attRes.json();
+              const found = attData.attempt;
+              if (found && !cancelled) {
+                activeAttemptIdRef.current = found._id;
+                setActiveAttempt(found);
+                setRestoredFromHistory(Boolean(attemptIdFromQuery));
+                if (typeof found.code === 'string' && found.code.trim()) {
+                  initialCode = found.code;
+                }
+                if (found.dryRunInput && typeof found.dryRunInput === 'object') {
+                  if (
+                    found.dryRunInput.rawInputs &&
+                    typeof found.dryRunInput.rawInputs === 'object'
+                  ) {
+                    initialInputs = {
+                      ...initialInputs,
+                      ...found.dryRunInput.rawInputs,
+                    };
+                  }
+                  if (typeof found.dryRunInput.freeformArgsText === 'string') {
+                    initialFreeform = found.dryRunInput.freeformArgsText;
+                  }
+                }
+              }
+            }
+          } catch {
+            // Keep default starterCode/inputs if attempt lookup fails
           }
+        }
+
+        if (cancelled) return;
+        loadedKeyRef.current = currentKey;
+        setCode(initialCode);
+        setRawInputs(initialInputs);
+        setFreeformArgsText(initialFreeform);
+
+        const hasRefAndSig =
+          Boolean(loaded.referenceSolution) &&
+          Boolean(loaded.functionName) &&
+          (loaded.params || []).length > 0;
+        const missingSeedTiers =
+          loaded.source === 'user' &&
+          hasRefAndSig &&
+          (loaded.seedTests || []).length === 0 &&
+          (loaded.tierWarnings || []).length === 0;
+        const canUpgradeWithoutAi =
+          loaded.source === 'user' &&
+          hasRefAndSig &&
+          (loaded.testsStale || missingSeedTiers);
+        const needsFullAi =
+          loaded.source === 'user' &&
+          !canUpgradeWithoutAi &&
+          (loaded.testsStale ||
+            loaded.totalTests === 0 ||
+            !loaded.referenceSolution);
+        const needsEasierOnly =
+          !canUpgradeWithoutAi &&
+          !needsFullAi &&
+          loaded.source === 'user' &&
+          !loaded.isEasierProblem &&
+          loaded.easierProblemStatus === 'none';
+
+        const triggerKey = `${loaded.slug}:${loaded.testsStale}:${loaded.totalTests}:${(loaded.seedTests || []).length}:${loaded.easierProblemStatus}`;
+        if (canUpgradeWithoutAi && autoTriggeredKeyRef.current !== triggerKey) {
+          autoTriggeredKeyRef.current = triggerKey;
+          runStagedPipeline(loaded, { fromStage: 2 });
+        } else if (needsFullAi && autoTriggeredKeyRef.current !== triggerKey) {
+          autoTriggeredKeyRef.current = triggerKey;
+          runStagedPipeline(loaded, { fromStage: 1 });
+        } else if (
+          needsEasierOnly &&
+          autoTriggeredKeyRef.current !== triggerKey
+        ) {
+          autoTriggeredKeyRef.current = triggerKey;
+          runStagedPipeline(loaded, { fromStage: 3 });
         }
       } catch (err) {
         if (!cancelled) {
@@ -412,7 +590,7 @@ export default function ProblemDetailPage() {
       cancelled = true;
       activeRunIdRef.current += 1;
     };
-  }, [slug, runStagedPipeline]);
+  }, [slug, attemptIdFromQuery, user?._id, authLoading, sessionExpired, runStagedPipeline]);
 
   // Re-validate typed inputs AND constraints on every keystroke
   const parsedParams = useMemo(() => {
@@ -465,7 +643,7 @@ export default function ProblemDetailPage() {
 
     setDeleting(true);
     try {
-      const response = await fetch(
+      const response = await authFetch(
         `/api/problems/${encodeURIComponent(problem.slug)}`,
         { method: 'DELETE' }
       );
@@ -627,6 +805,11 @@ export default function ProblemDetailPage() {
     setDryRunData(trace);
     setDryRunStepIndex(0);
     setDryRunPhase('ready');
+
+    // Update the active attempt with current code + dryRunInput when logged in
+    if (user) {
+      persistAttempt({});
+    }
   }
 
   /**
@@ -911,14 +1094,29 @@ export default function ProblemDetailPage() {
     }
 
     const passedCount = cases.filter((c) => c.passed).length;
+    const allPassed = passedCount === cases.length;
+    const examplesOnly =
+      seedTests.length === 0 && storedTests.every((t) => t.isExample);
+
     setSubmitResult({
       noTests: false,
       passedCount,
       totalCount: cases.length,
-      allPassed: passedCount === cases.length,
+      allPassed,
       cases,
     });
     setRunning(false);
+
+    // Update the active attempt with Submit results (server enforces:
+    // examples-only never saved as "passed", and "passed" stays sticky once reached).
+    if (user) {
+      persistAttempt({
+        status: allPassed ? 'passed' : 'failed',
+        passedTests: passedCount,
+        totalTests: cases.length,
+        examplesOnly,
+      });
+    }
   }
 
   if (loading) {
@@ -1177,6 +1375,72 @@ export default function ProblemDetailPage() {
           </div>
         </div>
 
+        {/* Phase 4: Active / Restored Attempt Status + Start Fresh */}
+        {user && (activeAttempt || attemptNotice) && (
+          <div className="attempt-status-bar">
+            <div className="attempt-status-info">
+              <span className="attempt-status-title">
+                {restoredFromHistory
+                  ? 'Restored attempt'
+                  : activeAttempt
+                    ? 'Active attempt'
+                    : 'Attempt'}
+              </span>
+              {activeAttempt && (
+                <span
+                  className={`badge ${
+                    activeAttempt.status === 'passed'
+                      ? 'badge-diff-easy'
+                      : activeAttempt.status === 'failed'
+                        ? 'badge-diff-hard'
+                        : 'badge-diff-medium'
+                  }`}
+                >
+                  {activeAttempt.status === 'passed'
+                    ? 'Passed'
+                    : activeAttempt.status === 'failed'
+                      ? 'Failed'
+                      : 'In Progress'}
+                </span>
+              )}
+              {activeAttempt?.date && (
+                <span className="muted-inline">
+                  {new Date(activeAttempt.date).toLocaleString()}
+                </span>
+              )}
+              {activeAttempt?.hintsUsed > 0 && (
+                <span className="muted-inline">
+                  · Hints: {activeAttempt.hintsUsed}
+                </span>
+              )}
+              {activeAttempt?.explanationViewed && (
+                <span className="muted-inline">· Explanation viewed</span>
+              )}
+              {attemptNotice && (
+                <span className="attempt-notice">{attemptNotice}</span>
+              )}
+            </div>
+            <button
+              type="button"
+              className="btn-secondary stage-retry-btn"
+              disabled={savingAttempt}
+              onClick={handleStartFresh}
+              title="Archive current attempt in History and start a fresh attempt"
+            >
+              Start Fresh
+            </button>
+          </div>
+        )}
+
+        {!user && !authLoading && (
+          <div className="hint-box" style={{ marginTop: 0, marginBottom: 16 }}>
+            <Link to="/login" state={{ from: `/problems/${problem.slug}` }}>
+              Log in
+            </Link>{' '}
+            to save your attempts and track your History.
+          </div>
+        )}
+
         {/* 3-Stage Test Creation Tracker */}
         {problem.source === 'user' && hasActivePipeline && (
           <div className="stage-tracker" role="status">
@@ -1379,6 +1643,17 @@ export default function ProblemDetailPage() {
           </div>
 
           <div className="editor-toolbar-actions">
+            {user && (
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={savingAttempt || running}
+                onClick={() => persistAttempt({ showSavedToast: true })}
+                title="Save current code and test input to your active attempt"
+              >
+                {savingAttempt ? 'Saving...' : 'Save'}
+              </button>
+            )}
             <button
               type="button"
               className="btn-secondary"
