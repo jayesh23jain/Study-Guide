@@ -4,6 +4,7 @@ import CodeEditor from '../components/CodeEditor.jsx';
 import TestInputPanel from '../components/TestInputPanel.jsx';
 import ResultPanel from '../components/ResultPanel.jsx';
 import LearningNotesBox from '../components/LearningNotesBox.jsx';
+import HintPanel from '../components/HintPanel.jsx';
 import DryRunPlayer, {
   DryRunControlsBar,
   DryRunInspector,
@@ -118,6 +119,16 @@ export default function ProblemDetailPage() {
   const [activeMode, setActiveMode] = useState(null); // 'run' | 'submit'
   const [runResult, setRunResult] = useState(null);
   const [submitResult, setSubmitResult] = useState(null);
+
+  // Phase 6 Hint-only AI state (saved on active attempt, levels unlock 1 -> 2 -> 3)
+  const [hints, setHints] = useState([]);
+  const [hintsUsed, setHintsUsed] = useState(0);
+  const [hintRequesting, setHintRequesting] = useState(false);
+  const [hintRequestLevel, setHintRequestLevel] = useState(null);
+  const [hintRetryingLevel, setHintRetryingLevel] = useState(null);
+  const [hintFallbackNotice, setHintFallbackNotice] = useState(null);
+  const [hintError, setHintError] = useState(null);
+  const [lastFailedTest, setLastFailedTest] = useState(null);
 
   // Phase 3 Dry Run state & dedicated full-viewport layout state
   const [dryRunMode, setDryRunMode] = useState(false);
@@ -599,6 +610,11 @@ export default function ProblemDetailPage() {
     notesConflictRef.current = null;
     setNotesSaveState('idle');
     setNotesSaveMessage('');
+    setHints([]);
+    setHintsUsed(0);
+    setHintFallbackNotice(null);
+    setHintError(null);
+    setLastFailedTest(null);
     attemptScopeRef.current = 'active';
 
     if (attemptIdFromQuery) {
@@ -731,6 +747,10 @@ export default function ProblemDetailPage() {
       notesConflictRef.current = null;
       setNotesSaveState('idle');
       setNotesSaveMessage('');
+      setHints([]);
+      setHintsUsed(0);
+      setHintError(null);
+      setLastFailedTest(null);
       loadedOwnerUserIdRef.current = incomingUserId;
       attemptScopeRef.current = attemptIdFromQuery || 'active';
 
@@ -770,6 +790,8 @@ export default function ProblemDetailPage() {
                 activeAttemptIdRef.current = found._id;
                 setActiveAttempt(found);
                 setRestoredFromHistory(Boolean(attemptIdFromQuery));
+                setHints(Array.isArray(found.hints) ? found.hints : []);
+                setHintsUsed(Number(found.hintsUsed) || 0);
                 serverNotes = typeof found.notes === 'string' ? found.notes : '';
                 serverNotesUpdatedAt =
                   found.notesUpdatedAt || found.updatedAt || found.date || null;
@@ -1169,6 +1191,12 @@ export default function ProblemDetailPage() {
     });
 
     if (userExec.status !== 'ok') {
+      setLastFailedTest({
+        label: 'Custom Run',
+        status: userExec.status,
+        inputDisplay,
+        error: userExec.error,
+      });
       setRunResult({
         ...userExec,
         inputDisplay,
@@ -1192,6 +1220,17 @@ export default function ProblemDetailPage() {
           refExec.result,
           problem.anyOrder
         );
+        if (!passed) {
+          setLastFailedTest({
+            label: 'Custom Run',
+            status: 'wrong_answer',
+            inputDisplay,
+            expected: refExec.result,
+            actual: userExec.result,
+          });
+        } else {
+          setLastFailedTest(null);
+        }
         setRunResult({
           status: 'ok',
           actual: userExec.result,
@@ -1411,6 +1450,23 @@ export default function ProblemDetailPage() {
     const examplesOnly =
       seedTests.length === 0 && storedTests.every((t) => t.isExample);
 
+    if (allPassed) {
+      setLastFailedTest(null);
+    } else {
+      const firstFail = cases.find((c) => !c.passed);
+      if (firstFail) {
+        setLastFailedTest({
+          label: firstFail.label,
+          sizeSummary: firstFail.sizeSummary,
+          status: firstFail.status === 'ok' ? 'wrong_answer' : firstFail.status,
+          inputDisplay: firstFail.inputDisplay,
+          expected: firstFail.expected,
+          actual: firstFail.actual,
+          error: firstFail.error,
+        });
+      }
+    }
+
     setSubmitResult({
       noTests: false,
       passedCount,
@@ -1429,6 +1485,62 @@ export default function ProblemDetailPage() {
         totalTests: cases.length,
         examplesOnly,
       });
+    }
+  }
+
+  async function handleRequestHint(level, userQuestion, { retry = false } = {}) {
+    if (!problem || !user || hintRequesting) return false;
+
+    setHintRequesting(true);
+    setHintRequestLevel(level);
+    setHintRetryingLevel(retry ? level : null);
+    setHintError(null);
+
+    try {
+      const res = await authFetch('/api/hints', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          problemSlug: problem.slug,
+          attemptId: activeAttemptIdRef.current || undefined,
+          level,
+          userCode: code,
+          userQuestion,
+          lastFailedTest,
+          retry,
+        }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `Hint request failed (HTTP ${res.status}).`);
+      }
+
+      if (data.attemptId) {
+        activeAttemptIdRef.current = data.attemptId;
+      }
+      setHintFallbackNotice(data.fallbackNotice || null);
+      setHints(Array.isArray(data.hints) ? data.hints : []);
+      setHintsUsed(Number(data.hintsUsed) || 0);
+      setActiveAttempt((prev) =>
+        prev
+          ? { ...prev, hints: data.hints, hintsUsed: data.hintsUsed }
+          : {
+              _id: data.attemptId,
+              status: 'in_progress',
+              hints: data.hints,
+              hintsUsed: data.hintsUsed,
+              date: new Date().toISOString(),
+            }
+      );
+      return true;
+    } catch (err) {
+      setHintError(err.message || 'Could not get hint.');
+      return false;
+    } finally {
+      setHintRequesting(false);
+      setHintRequestLevel(null);
+      setHintRetryingLevel(null);
     }
   }
 
@@ -2079,6 +2191,16 @@ export default function ProblemDetailPage() {
                 <span className="status-dot ok" />
               )}
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={bottomTab === 'hints'}
+              className={`drawer-tab ${bottomTab === 'hints' ? 'active' : ''}`}
+              onClick={() => setBottomTab('hints')}
+            >
+              <span>Hints ({hintsUsed}/3)</span>
+              {hintsUsed > 0 && <span className="status-dot warn" />}
+            </button>
           </div>
 
           {bottomTab === 'input' ? (
@@ -2105,12 +2227,29 @@ export default function ProblemDetailPage() {
               verificationNote={problem.verificationNote}
               tierWarnings={problem.tierWarnings}
             />
-          ) : (
+          ) : bottomTab === 'dryrun' ? (
             <DryRunPlayer
               phase={dryRunPhase}
               dryRunData={dryRunData}
               currentStepIndex={dryRunStepIndex}
               onStepChange={setDryRunStepIndex}
+            />
+          ) : (
+            <HintPanel
+              isLoggedIn={Boolean(user)}
+              problemSlug={problem.slug}
+              hints={hints}
+              hintsUsed={hintsUsed}
+              lastFailedTest={lastFailedTest}
+              requesting={hintRequesting}
+              requestingLevel={hintRequestLevel}
+              retryingLevel={hintRetryingLevel}
+              fallbackNotice={hintFallbackNotice}
+              error={hintError}
+              onRequestHint={handleRequestHint}
+              onRetryHint={(lvl, q) =>
+                handleRequestHint(lvl, q, { retry: true })
+              }
             />
           )}
         </div>

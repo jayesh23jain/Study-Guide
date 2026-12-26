@@ -48,11 +48,34 @@ const attemptSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
-    // Reserved for Phase 6 / 7 (Hint-only AI & easier problem fallback)
+    // Phase 6 & 7: hints saved on the active attempt; hintsUsed tracks highest
+    // sequential level successfully generated (0..3).
     hintsUsed: {
       type: Number,
       default: 0,
       min: 0,
+      max: 3,
+    },
+    hints: {
+      type: [
+        new mongoose.Schema(
+          {
+            level: { type: Number, enum: [1, 2, 3], required: true },
+            question: { type: String, default: '' },
+            text: { type: String, required: true },
+            provider: {
+              type: String,
+              enum: ['gemini', 'ollama'],
+              default: 'ollama',
+            },
+            model: { type: String, default: '' },
+            isRetry: { type: Boolean, default: false },
+            createdAt: { type: Date, default: Date.now },
+          },
+          { _id: false }
+        ),
+      ],
+      default: [],
     },
     // Saved Test Input / Dry Run input snapshot ({ rawInputs, freeformArgsText })
     dryRunInput: {

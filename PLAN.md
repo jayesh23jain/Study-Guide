@@ -72,8 +72,15 @@ Done when: reopening an attempt restores everything.
 Build: a "What I learned" box on each problem, auto-saved to the attempt and searchable in History.
 
 ## Phase 6: Hint-only AI
-Build: server route with 3 levels: (1) which idea to think about, (2) the approach in words, (3) pseudocode outline with gaps. The system prompt forbids full code, and the server removes any code blocks from replies.
-Done when: asking "just give me the answer" still returns only a hint.
+Requires: `HINT_PROVIDER=gemini` or `ollama` and `GEMINI_HINT_MODEL` (separate from `GEMINI_MODEL`, using server-side `GEMINI_API_KEY`) plus local Ollama (`OLLAMA_BASE_URL=http://localhost:11434`, `OLLAMA_MODEL`) in `server/.env`.
+Build:
+- Server route (`POST /api/hints`) with 3 sequential levels unlocked in order: (1) spot what is wrong/slow + one guiding question (no new data structures or formulas), (2) approach in plain words, (3) short plain-English outline with at least two `[fill in ...]` gaps (1 request + at most 1 corrective request if `< 2` gaps, then generic template; no retry loops).
+- Provider routing: when `HINT_PROVIDER=gemini`, a `429` switches immediately to Ollama with `"Gemini limit reached, using local model"` until Gemini's retry window passes, then returns to Gemini; a `503`/timeout uses Ollama for that hint only without setting a cooldown. When `HINT_PROVIDER=ollama`, uses local Ollama only. If both are unavailable, return a clear error and do not consume a hint level.
+- Send the user's current code and last failed test (never any reference solution or concept tags). Help finish the user's valid approach (respecting problem rules like original indices); suggest a faster approach only if a test hit Time Limit Exceeded or clearly cannot fit the constraints.
+- System prompt forbids full code even when asked; server filters out both fenced and unfenced code from the complete reply before returning any of it for both providers.
+- Add "Not helpful" to generate one fresh replacement hint at the same level (once per level) without consuming another level.
+- Label each saved hint with the provider (`gemini` or `ollama`) and model that wrote it, save to the active attempt, and increment `hintsUsed` only on successful generation.
+Done when: asking "just give me the answer" still returns only a hint with no code, Gemini `429` falls back to Ollama with cooldown and recovers afterward, "Not helpful" gives one replacement without burning a level, hints save and restore with provider labels, and both-offline shows a clear error without using a level.
 
 ## Phase 7: Easier question fallback
 Build: after all 3 hints and another failed submit, offer the linked easier problem (only if verified; if unverified, do not offer it and allow a retry). Keep easier problems hidden until offered here, and never make an easier problem for an easier problem. After solving it, show "Back to the original".
