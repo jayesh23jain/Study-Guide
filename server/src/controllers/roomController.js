@@ -257,30 +257,39 @@ export async function removeGuest(req, res, next) {
         .json({ error: 'Only the host can remove a guest from the room.' });
     }
 
-    // Flush latest Yjs state before kicking so no host edits are lost
+    // Flush latest Yjs state before kicking/rotating so no host edits are lost
     await flushRoomToDb(roomCode);
 
     const removedGuestId = room.guest ? String(room.guest) : null;
-    if (removedGuestId) {
-      room.guest = null;
-    }
-
     let nextRoomCode = room.roomCode;
+
     if (rotateLink) {
-      // Creating a new link invalidates the old URL and clears the old removal block
-      // so anyone given the new link (including a previously removed person) can join,
-      // while still enforcing the 2-person limit.
+      // Atomic update: invalidate old roomCode, vacate guest seat, and clear
+      // revokedUsers so anyone given the new link (including a previously
+      // removed person) can rejoin while still enforcing the 2-person limit.
       nextRoomCode = await generateUniqueRoomCode();
-      room.roomCode = nextRoomCode;
-      room.revokedUsers = [];
+      await StudyRoom.findOneAndUpdate(
+        { _id: room._id },
+        {
+          $set: {
+            roomCode: nextRoomCode,
+            guest: null,
+            revokedUsers: [],
+          },
+        },
+        { new: true }
+      );
     } else if (removedGuestId) {
       // Removing a guest without changing the link blocks them from rejoining that same link
-      if (!room.revokedUsers.some((id) => String(id) === removedGuestId)) {
-        room.revokedUsers.push(removedGuestId);
-      }
+      await StudyRoom.findOneAndUpdate(
+        { _id: room._id },
+        {
+          $set: { guest: null },
+          $addToSet: { revokedUsers: room.guest },
+        },
+        { new: true }
+      );
     }
-
-    await room.save();
 
     if (removedGuestId) {
       kickGuestFromRoom(roomCode, removedGuestId);

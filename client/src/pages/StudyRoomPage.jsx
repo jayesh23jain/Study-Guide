@@ -140,6 +140,7 @@ export default function StudyRoomPage() {
     setLoading(true);
     setRoomError(null);
     setKickedMessage(null);
+    setCollabSession(null);
     setPartnerRunStatus(null);
     setRunResult(null);
     setSubmitResult(null);

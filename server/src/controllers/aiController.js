@@ -463,6 +463,7 @@ Return ONLY valid JSON:
   "inputGenerator": "function generateInput(rng) { return { nums: ... }; }"
 }
 Rules:
+- inputGenerator MUST declare \`function generateInput(rng)\` where \`rng()\` returns a float in [0, 1) and \`rng.int(min, max)\` returns an integer in [min, max] inclusive. Do not call any external libraries.
 - Keep generated inputs small so 200 brute-force runs finish well under 1s.
 - Include at least 2 concrete examples whose input keys match params[].name.`;
 

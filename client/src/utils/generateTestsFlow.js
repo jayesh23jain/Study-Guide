@@ -252,8 +252,39 @@ export async function runLocalTierUpgrade(problem, { onProgress } = {}) {
 }
 
 /**
- * STAGE 3 (background, non-blocking): Creates and verifies one hidden easier
- * warm-up problem last without blocking Run or Submit.
+ * Helper to persist a verified (or unverified) Stage 3 warm-up problem.
+ */
+async function saveStage3Easier(problemSlug, ep, verification) {
+  const saveRes = await authFetch(
+    `/api/problems/${encodeURIComponent(problemSlug)}/generated-tests`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        stage: 3,
+        easierProblem: {
+          ...ep,
+          tests:
+            verification.tests.length > 0 ? verification.tests : ep.examples || [],
+          seedTests: verification.seedTests || [],
+          tierWarnings: verification.tierWarnings || [],
+          verificationStatus: verification.verificationStatus,
+          verificationNote: verification.verificationNote,
+        },
+      }),
+    }
+  );
+  const saveData = await saveRes.json().catch(() => ({}));
+  if (!saveRes.ok) {
+    throw new Error(saveData.error || `Stage 3 save failed (HTTP ${saveRes.status}).`);
+  }
+  return reloadProblem(problemSlug);
+}
+
+/**
+ * STAGE 3 (on-demand): Re-verifies an already-saved unverified warm-up in the
+ * browser Web Worker first (0 AI calls). Generates a brand-new warm-up with AI
+ * ONLY if no saved warm-up exists or local re-verification still fails.
  * Never makes an easier problem for an easier problem.
  */
 export async function runStage3(problem, { onProgress } = {}) {
@@ -267,6 +298,45 @@ export async function runStage3(problem, { onProgress } = {}) {
     };
   }
 
+  // 1. If an unverified warm-up is already saved, try re-verifying it first with 0 AI calls
+  const savedEp = problem.savedUnverifiedEasier;
+  if (
+    problem.easierProblemStatus === 'unverified' &&
+    savedEp?.functionName &&
+    savedEp?.referenceSolution &&
+    savedEp?.bruteForceSolution &&
+    savedEp?.inputGenerator
+  ) {
+    onProgress?.('Re-verifying saved warm-up in browser Web Worker (no AI call)...');
+    const recheck = await verifyBundleInWorker({
+      functionName: savedEp.functionName,
+      params: savedEp.params || [],
+      constraints: savedEp.constraints || [],
+      examples: savedEp.examples || [],
+      anyOrder: Boolean(savedEp.anyOrder),
+      referenceSolution: savedEp.referenceSolution,
+      bruteForceSolution: savedEp.bruteForceSolution,
+      inputGenerator: savedEp.inputGenerator,
+    });
+
+    if (recheck.verificationStatus === 'verified') {
+      onProgress?.('Saving verified warm-up...');
+      const fresh = await saveStage3Easier(problem.slug, savedEp, recheck);
+      const durationMs = Math.round(performance.now() - startedAt);
+      console.log(
+        `[Stage 3] Re-verified saved warm-up without AI for "${problem.slug}" in ${formatSeconds(durationMs)}`
+      );
+      return {
+        problem: fresh,
+        durationMs,
+        skipped: false,
+        reverifiedWithoutAi: true,
+      };
+    }
+    onProgress?.('Saved warm-up still failed verification — generating a new one...');
+  }
+
+  // 2. Otherwise generate a new warm-up with Gemini and verify it in the Web Worker
   onProgress?.('Creating warm-up problem...');
   const data = await postAiWithProgress(
     '/api/ai/stage3-easier',
@@ -296,31 +366,7 @@ export async function runStage3(problem, { onProgress } = {}) {
   });
 
   onProgress?.('Saving warm-up problem...');
-  const saveRes = await authFetch(
-    `/api/problems/${encodeURIComponent(problem.slug)}/generated-tests`,
-    {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        stage: 3,
-        easierProblem: {
-          ...ep,
-          tests:
-            verification.tests.length > 0 ? verification.tests : ep.examples || [],
-          seedTests: verification.seedTests || [],
-          tierWarnings: verification.tierWarnings || [],
-          verificationStatus: verification.verificationStatus,
-          verificationNote: verification.verificationNote,
-        },
-      }),
-    }
-  );
-  const saveData = await saveRes.json().catch(() => ({}));
-  if (!saveRes.ok) {
-    throw new Error(saveData.error || `Stage 3 save failed (HTTP ${saveRes.status}).`);
-  }
-
-  const fresh = await reloadProblem(problem.slug);
+  const fresh = await saveStage3Easier(problem.slug, ep, verification);
   const durationMs = Math.round(performance.now() - startedAt);
   console.log(
     `[Stage 3] Hidden warm-up (${fresh.easierProblemStatus}) finished for "${problem.slug}" in ${formatSeconds(durationMs)}`
@@ -330,5 +376,6 @@ export async function runStage3(problem, { onProgress } = {}) {
     problem: fresh,
     durationMs,
     skipped: false,
+    reverifiedWithoutAi: false,
   };
 }

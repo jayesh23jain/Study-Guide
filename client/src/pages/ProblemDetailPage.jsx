@@ -1595,7 +1595,11 @@ export default function ProblemDetailPage() {
     // 2. Missing or previously unverified -> create & verify on demand in Web Worker
     setEasierCreating(true);
     setEasierError(null);
-    setEasierProgress('Creating warm-up problem...');
+    setEasierProgress(
+      problem.easierProblemStatus === 'unverified' && problem.savedUnverifiedEasier
+        ? 'Re-verifying saved warm-up (no AI call)...'
+        : 'Creating warm-up problem...'
+    );
 
     try {
       const s3 = await runStage3(problem, {
@@ -2037,18 +2041,9 @@ export default function ProblemDetailPage() {
           }
         >
           <div className="problem-pane-top">
-            {problem.isEasierProblem && parentProblemSlug ? (
-              <Link
-                to={`/problems/${encodeURIComponent(parentProblemSlug)}`}
-                className="btn-secondary back-to-problem-btn"
-              >
-                &larr; Back to your problem
-              </Link>
-            ) : (
-              <Link to="/problems" className="back-link">
-                &larr; All Problems
-              </Link>
-            )}
+            <Link to="/problems" className="back-link">
+              &larr; All Problems
+            </Link>
 
             <div className="problem-pane-actions">
               {!problem.isEasierProblem && user && (
@@ -2182,7 +2177,10 @@ export default function ProblemDetailPage() {
                   onClick={handleTryEasier}
                 >
                   {easierCreating
-                    ? 'Creating warm-up...'
+                    ? problem.easierProblemStatus === 'unverified' &&
+                      problem.savedUnverifiedEasier
+                      ? 'Re-verifying...'
+                      : 'Creating warm-up...'
                     : problem.easierProblemStatus === 'unverified' || easierError
                       ? 'Retry'
                       : 'Try an easier one'}
@@ -2382,26 +2380,6 @@ export default function ProblemDetailPage() {
             </button>
           </div>
         )}
-
-        {showStaticRetryBanners &&
-          !isUnverified &&
-          problem.easierProblemStatus === 'unverified' && (
-            <div className="gen-banner gen-banner-warn" role="status">
-              <div className="gen-banner-text">
-                <strong>Hidden warm-up problem unverified</strong>
-                <span>
-                  It won&apos;t be offered in Phase 7 until verified.
-                </span>
-              </div>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => runStagedPipeline(problem, { fromStage: 3 })}
-              >
-                Retry
-              </button>
-            </div>
-          )}
 
         {problem.concepts?.length > 0 && (
           <div className="concept-list" style={{ marginBottom: 18 }}>

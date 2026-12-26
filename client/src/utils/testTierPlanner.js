@@ -18,15 +18,53 @@ export const MAX_2D_SIDE_CAP = 1000;
 
 const COLLECTION_TYPES = new Set(['int[]', 'string[]', 'string', 'int[][]']);
 
-// Deterministic Mulberry32 PRNG shared between verification and Submit replay
+// Deterministic Mulberry32 PRNG shared between verification and Submit replay.
+// Callable directly as rng() -> [0, 1), and also exposes helper methods
+// (rng.int, rng.float, rng.bool, rng.pick, rng.next, rng.string) so AI-written
+// inputGenerators using either style run reliably in the Web Worker.
 export function createRng(seed = 20260226) {
   let state = seed >>> 0;
-  return function rng() {
+  function rng() {
     state = (state + 0x6d2b79f5) >>> 0;
     let t = Math.imul(state ^ (state >>> 15), 1 | state);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+
+  rng.next = rng;
+  rng.int = (min = 0, max = 100) => {
+    const lo = Math.ceil(Number(min));
+    const hi = Math.floor(Number(max));
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
+      return Number.isFinite(lo) ? lo : 0;
+    }
+    return lo + Math.floor(rng() * (hi - lo + 1));
   };
+  rng.float = (min = 0, max = 1) => {
+    const lo = Number(min);
+    const hi = Number(max);
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
+      return Number.isFinite(lo) ? lo : 0;
+    }
+    return lo + rng() * (hi - lo);
+  };
+  rng.bool = (probability = 0.5) => rng() < probability;
+  rng.pick = (arr) => {
+    if (!Array.isArray(arr) || arr.length === 0) return undefined;
+    return arr[Math.floor(rng() * arr.length)];
+  };
+  rng.string = (length = 5, charset = 'abcdefghijklmnopqrstuvwxyz') => {
+    const len = Math.max(0, Math.floor(Number(length) || 0));
+    const chars = String(charset || 'abcdefghijklmnopqrstuvwxyz');
+    if (chars.length === 0 || len === 0) return '';
+    let out = '';
+    for (let i = 0; i < len; i++) {
+      out += chars[Math.floor(rng() * chars.length)];
+    }
+    return out;
+  };
+
+  return rng;
 }
 
 function randomInt(rng, min, max) {

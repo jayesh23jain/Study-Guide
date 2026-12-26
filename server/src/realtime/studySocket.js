@@ -290,13 +290,15 @@ export function kickGuestFromRoom(roomCode, guestUserId, reason = 'You were remo
 }
 
 /**
- * Migrates an active in-memory room when the host rotates to a brand-new room link.
+ * Migrates an active in-memory room synchronously when the host rotates to a
+ * brand-new room link, ensuring zero race window for the guest joining the new code.
  */
 export async function migrateActiveRoomCode(oldCode, newCode) {
   const entry = activeRooms.get(oldCode);
   if (!entry) return;
 
-  await persistActiveRoom(oldCode);
+  entry.guestId = null;
+  entry.guestName = '';
   activeRooms.delete(oldCode);
   activeRooms.set(newCode, entry);
 

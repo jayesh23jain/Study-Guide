@@ -277,7 +277,10 @@ export async function getProblemBySlug(req, res, next) {
   try {
     const slug = req.params.slug.toLowerCase().trim();
     const problem = await Problem.findOne({ slug })
-      .populate('easierProblem', 'slug title verificationStatus verificationNote')
+      .populate(
+        'easierProblem',
+        'slug title statement concepts functionName params returnType anyOrder constraints tests referenceSolution bruteForceSolution inputGenerator verificationStatus verificationNote'
+      )
       .lean();
 
     if (!problem) {
@@ -306,6 +309,37 @@ export async function getProblemBySlug(req, res, next) {
         ? problem.easierProblem.verificationStatus
         : 'none';
     const easierVerified = easierProblemStatus === 'verified';
+
+    // When a user's saved warm-up is unverified, include its saved verification
+    // bundle so Retry can re-verify it locally in the Web Worker (0 AI calls)
+    // before falling back to generating a new warm-up. Never expose its slug!
+    let savedUnverifiedEasier = null;
+    if (
+      problem.source === 'user' &&
+      !problem.isEasierProblem &&
+      easierProblemStatus === 'unverified' &&
+      problem.easierProblem?.functionName &&
+      problem.easierProblem?.referenceSolution &&
+      problem.easierProblem?.bruteForceSolution &&
+      problem.easierProblem?.inputGenerator
+    ) {
+      const ep = problem.easierProblem;
+      const epTests = Array.isArray(ep.tests) ? ep.tests : [];
+      savedUnverifiedEasier = {
+        title: ep.title,
+        statement: ep.statement,
+        concepts: ep.concepts || [],
+        functionName: ep.functionName,
+        params: ep.params || [],
+        returnType: ep.returnType || '',
+        anyOrder: Boolean(ep.anyOrder),
+        constraints: ep.constraints || [],
+        examples: epTests.filter((t) => t.isExample),
+        referenceSolution: ep.referenceSolution,
+        bruteForceSolution: ep.bruteForceSolution,
+        inputGenerator: ep.inputGenerator,
+      };
+    }
 
     // When viewing an easier warm-up, look up its parent problem so
     // "Back to your problem" works reliably even after a page refresh.
@@ -356,6 +390,7 @@ export async function getProblemBySlug(req, res, next) {
         easierProblemNote: problem.easierProblem?.verificationNote || '',
         easierProblemSlug: easierVerified ? problem.easierProblem.slug : null,
         easierProblemTitle: easierVerified ? problem.easierProblem.title : null,
+        savedUnverifiedEasier,
         parentProblemSlug,
         parentProblemTitle,
         concepts: problem.concepts,
