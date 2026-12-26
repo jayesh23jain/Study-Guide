@@ -27,6 +27,42 @@ function toUint8Array(data) {
 }
 
 /**
+ * Normalizes any CRLF ("\r\n") or stray CR ("\r") inside a Y.Text to LF ("\n")
+ * in-place as a normal Yjs CRDT transaction so:
+ * - Zero text is ever lost in already-saved rooms
+ * - Open/reconnecting windows receive the cleanup delta cleanly via Yjs sync
+ * Returns true if any "\r" characters were removed/normalized.
+ */
+export function normalizeYTextToLF(ytext) {
+  const str = ytext.toString();
+  if (!str.includes('\r')) return false;
+
+  ytext.doc.transact(() => {
+    // Scan right-to-left so earlier indices stay valid as we delete/replace
+    for (let i = str.length - 1; i >= 0; i--) {
+      if (str[i] === '\r') {
+        if (str[i + 1] === '\n') {
+          // "\r\n" -> delete the "\r" leaving "\n"
+          ytext.delete(i, 1);
+        } else {
+          // Lone "\r" -> replace with "\n"
+          ytext.delete(i, 1);
+          ytext.insert(i, '\n');
+        }
+      }
+    }
+  }, 'eol-normalize');
+
+  return true;
+}
+
+export function normalizeRoomDocToLF(ydoc) {
+  const codeFixed = normalizeYTextToLF(ydoc.getText('code'));
+  const noteFixed = normalizeYTextToLF(ydoc.getText('notepad'));
+  return codeFixed || noteFixed;
+}
+
+/**
  * Saves the room's shared notepad & shared code snapshot to BOTH participants'
  * History as dedicated study-session Attempt entries (isActive: false).
  * Hard rule: NEVER modifies either user's solo active attempt or marks a solo
@@ -176,14 +212,20 @@ async function getOrLoadActiveRoom(roomDoc) {
   if (roomDoc.yjsState && roomDoc.yjsState.length > 0) {
     Y.applyUpdate(ydoc, new Uint8Array(roomDoc.yjsState));
   } else {
-    const starter = roomDoc.codeText || roomDoc.problem?.starterCode || '';
+    const starter = String(
+      roomDoc.codeText || roomDoc.problem?.starterCode || ''
+    ).replace(/\r\n|\r/g, '\n');
     if (starter) {
       ydoc.getText('code').insert(0, starter);
     }
-    if (roomDoc.notepadText) {
-      ydoc.getText('notepad').insert(0, roomDoc.notepadText);
+    const savedNote = String(roomDoc.notepadText || '').replace(/\r\n|\r/g, '\n');
+    if (savedNote) {
+      ydoc.getText('notepad').insert(0, savedNote);
     }
   }
+
+  // Fix already-saved rooms containing CRLF without losing any text
+  const normalizedExisting = normalizeRoomDocToLF(ydoc);
 
   entry = {
     roomId: roomDoc._id,
@@ -199,6 +241,14 @@ async function getOrLoadActiveRoom(roomDoc) {
     saveTimer: null,
   };
   activeRooms.set(roomDoc.roomCode, entry);
+
+  if (normalizedExisting) {
+    // Persist the cleaned LF yjsState immediately so MongoDB is healed
+    persistActiveRoom(roomDoc.roomCode).catch((err) => {
+      console.error(`[StudyRoom] Failed to save LF-normalized room ${roomDoc.roomCode}:`, err.message);
+    });
+  }
+
   return entry;
 }
 
@@ -548,6 +598,20 @@ export function attachStudySocket(httpServer) {
           roomCode: code,
           update: Buffer.from(bytes),
         });
+
+        // If any client (e.g. an already-open tab) sent "\r", strip it via a Yjs
+        // transaction and broadcast the cleanup delta to ALL open windows so they resync.
+        const beforeCleanupSv = Y.encodeStateVector(entry.ydoc);
+        if (normalizeRoomDocToLF(entry.ydoc)) {
+          const cleanupDelta = Y.encodeStateAsUpdate(entry.ydoc, beforeCleanupSv);
+          if (cleanupDelta.byteLength > 2) {
+            io.to(code).emit('yjs:update', {
+              roomCode: code,
+              update: Buffer.from(cleanupDelta),
+            });
+          }
+        }
+
         scheduleRoomPersist(code);
       } catch (err) {
         console.error(`[StudyRoom] Invalid Yjs update in ${code}:`, err.message);

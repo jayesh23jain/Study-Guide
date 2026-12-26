@@ -13,6 +13,7 @@ import SharedNotepad from '../components/SharedNotepad.jsx';
 import TestInputPanel from '../components/TestInputPanel.jsx';
 import ResultPanel from '../components/ResultPanel.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
+import { useWorkspaceLayout } from '../utils/useWorkspaceLayout.js';
 import { authFetch, getStoredToken } from '../utils/authFetch.js';
 import {
   formatParamForInput,
@@ -89,9 +90,10 @@ export default function StudyRoomPage() {
   const [hostNotice, setHostNotice] = useState('');
   const [partnerRunStatus, setPartnerRunStatus] = useState(null);
 
-  // Shared Yjs doc + Awareness (persists across disconnects/reconnects so offline edits merge!)
+  // Shared Yjs doc + Awareness (persists across disconnects/reconnects and React StrictMode!)
   const [collabSession, setCollabSession] = useState(null); // { ydoc, awareness }
   const socketRef = useRef(null);
+  const roomSyncedRef = useRef(false);
   const activeRoomCodeRef = useRef(urlRoomCode);
   const latestCodeRef = useRef('');
 
@@ -103,6 +105,22 @@ export default function StudyRoomPage() {
   const [activeMode, setActiveMode] = useState(null);
   const [runResult, setRunResult] = useState(null);
   const [submitResult, setSubmitResult] = useState(null);
+
+  // Persistent split layout & narrow-screen pane switcher
+  const {
+    workspaceRef,
+    editorColumnRef,
+    leftPercent,
+    drawerPercent,
+    questionCollapsed,
+    toggleQuestionCollapsed,
+    draggingAxis,
+    startColDrag,
+    startRowDrag,
+    resetLeftSplit,
+    resetDrawerSplit,
+  } = useWorkspaceLayout();
+  const [mobilePane, setMobilePane] = useState('code'); // 'question' | 'code' | 'results'
 
   // Keep ref aligned when host rotates link cleanly without remounting
   useEffect(() => {
@@ -180,6 +198,7 @@ export default function StudyRoomPage() {
     socketRef.current = socket;
 
     const sendJoinWithStateVector = () => {
+      roomSyncedRef.current = false;
       setConnectionState('connected');
       const sv = Y.encodeStateVector(ydoc);
       socket.emit('room:join', {
@@ -191,10 +210,12 @@ export default function StudyRoomPage() {
     socket.on('connect', sendJoinWithStateVector);
 
     socket.on('disconnect', () => {
+      roomSyncedRef.current = false;
       setConnectionState('reconnecting');
     });
 
     socket.on('connect_error', (err) => {
+      roomSyncedRef.current = false;
       setConnectionState('reconnecting');
       if (err?.message?.toLowerCase().includes('session')) {
         setRoomError(err.message);
@@ -207,7 +228,10 @@ export default function StudyRoomPage() {
         Y.applyUpdate(ydoc, new Uint8Array(payload.update), 'remote');
       }
 
-      // Send any offline local edits that the server is missing
+      // Mark joined before flushing local offline diff so live updates stay in order
+      roomSyncedRef.current = true;
+
+      // Send any offline or pre-sync local edits that the server is missing
       if (payload.serverStateVector) {
         const clientDiff = Y.encodeStateAsUpdate(
           ydoc,
@@ -317,10 +341,11 @@ export default function StudyRoomPage() {
       if (error) setRoomError(error);
     });
 
-    // Forward local Yjs edits (both code and shared notepad) to server when online
+    // Forward local Yjs edits only after room:sync completes; edits made while
+    // connecting/reconnecting stay in ydoc and flush automatically via room:sync diff.
     const handleLocalDocUpdate = (update, origin) => {
       if (origin === 'remote') return;
-      if (socket.connected) {
+      if (socket.connected && roomSyncedRef.current) {
         socket.emit('yjs:update', {
           roomCode: activeRoomCodeRef.current,
           update,
@@ -333,7 +358,7 @@ export default function StudyRoomPage() {
     const handleAwarenessUpdate = ({ added, updated, removed }, origin) => {
       if (origin === 'remote') return;
       const changed = [...added, ...updated, ...removed];
-      if (changed.length === 0 || !socket.connected) return;
+      if (changed.length === 0 || !socket.connected || !roomSyncedRef.current) return;
       const bytes = encodeAwarenessUpdate(awareness, changed);
       socket.emit('awareness:update', {
         roomCode: activeRoomCodeRef.current,
@@ -344,10 +369,11 @@ export default function StudyRoomPage() {
     awareness.on('update', handleAwarenessUpdate);
 
     return () => {
+      // Important: Do NOT destroy ydoc/awareness here — React <StrictMode> runs this
+      // cleanup and immediately remounts with the same collabSession!
+      roomSyncedRef.current = false;
       ydoc.off('update', handleLocalDocUpdate);
       awareness.off('update', handleAwarenessUpdate);
-      awareness.destroy();
-      ydoc.destroy();
       socket.disconnect();
       socketRef.current = null;
     };
@@ -543,6 +569,7 @@ export default function StudyRoomPage() {
     setRunning(true);
     setActiveMode('run');
     setBottomTab('result');
+    setMobilePane('results');
     emitRunStatus({ mode: 'run', state: 'running', summary: 'Running custom input...' });
 
     const userExec = await runCodeInWorker({
@@ -620,6 +647,7 @@ export default function StudyRoomPage() {
     setRunning(true);
     setActiveMode('submit');
     setBottomTab('result');
+    setMobilePane('results');
 
     if (storedTests.length === 0 && seedTests.length === 0) {
       setSubmitResult({ noTests: true, cases: [] });
@@ -841,18 +869,36 @@ export default function StudyRoomPage() {
   const isHost = room.role === 'host';
 
   return (
-    <div className="study-room-shell">
-      {/* Top Study Room Bar */}
-      <div className="study-room-topbar">
+    <div
+      className={`workspace-page-shell study-room-shell ${
+        draggingAxis ? `is-dragging-${draggingAxis}` : ''
+      } mobile-pane-${mobilePane}`}
+    >
+      {/* One compact Study Room header (never clips) */}
+      <header className="study-room-topbar">
         <div className="study-topbar-left">
-          <Link to="/study" className="back-link">
-            &larr; Study
+          <Link to="/study" className="back-link study-back-link" title="Back to Study Lobby">
+            &larr;
           </Link>
-          <span className="study-room-title">{problem.title}</span>
-          <span className="badge badge-neutral">
-            {connectionState === 'connected'
-              ? 'Live · Synced'
-              : 'Reconnecting (offline edits will merge)...'}
+          <span className="study-room-title" title={problem.title}>
+            {problem.title}
+          </span>
+          <span
+            className="study-sync-pill"
+            title={
+              connectionState === 'connected'
+                ? 'Connected and syncing live via Yjs'
+                : 'Reconnecting — offline edits will merge automatically'
+            }
+          >
+            <span
+              className={`status-dot ${
+                connectionState === 'connected' ? 'ok' : 'warn pulse-dot'
+              }`}
+            />
+            <span>
+              {connectionState === 'connected' ? 'Synced' : 'Reconnecting'}
+            </span>
           </span>
         </div>
 
@@ -862,18 +908,19 @@ export default function StudyRoomPage() {
               key={p.userId}
               className="participant-pill"
               style={{ borderColor: p.color }}
+              title={`${p.name} (${p.role})`}
             >
               <span
                 className="participant-dot"
                 style={{ backgroundColor: p.color }}
               />
-              <span>
-                {p.name} ({p.role})
-              </span>
+              <span>{p.name}</span>
             </span>
           ))}
           {!room.guest && (
-            <span className="muted-inline">Waiting for partner to join...</span>
+            <span className="muted-inline study-waiting-text">
+              Waiting for partner
+            </span>
           )}
         </div>
 
@@ -883,13 +930,17 @@ export default function StudyRoomPage() {
             className="btn-secondary stage-retry-btn"
             onClick={handleCopyLink}
           >
-            {copiedLink ? 'Link copied!' : 'Copy room link'}
+            {copiedLink ? 'Copied!' : 'Copy link'}
           </button>
 
           <button
             type="button"
             className={`stage-retry-btn ${notepadOpen ? 'btn' : 'btn-secondary'}`}
-            onClick={handleToggleNotepad}
+            onClick={() => {
+              handleToggleNotepad();
+              if (!notepadOpen) setMobilePane('code');
+            }}
+            title={notepadNotice || 'Toggle shared notepad'}
           >
             {notepadOpen ? 'Hide Notepad' : 'Shared Notepad'}
           </button>
@@ -912,7 +963,7 @@ export default function StudyRoomPage() {
               className="btn-secondary stage-retry-btn"
               disabled={hostActionBusy}
               onClick={() => handleRemoveGuest({ rotateLink: true })}
-              title="Invalidate current link, remove guest if present, and create a new link"
+              title="Invalidate old link and create a new link"
             >
               {room.guest ? 'Remove & new link' : 'New link'}
             </button>
@@ -926,39 +977,57 @@ export default function StudyRoomPage() {
               onClick={handleDeleteRoom}
               title="Delete this study room permanently"
             >
-              Delete room
+              Delete
             </button>
           )}
         </div>
+      </header>
+
+      {/* Narrow-screen pane switcher (<= 860px) */}
+      <div className="mobile-pane-tabs" role="tablist" aria-label="Study room sections">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobilePane === 'question'}
+          className={`mobile-pane-tab ${mobilePane === 'question' ? 'active' : ''}`}
+          onClick={() => setMobilePane('question')}
+        >
+          Question
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobilePane === 'code'}
+          className={`mobile-pane-tab ${mobilePane === 'code' ? 'active' : ''}`}
+          onClick={() => setMobilePane('code')}
+        >
+          Code
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobilePane === 'results'}
+          className={`mobile-pane-tab ${mobilePane === 'results' ? 'active' : ''}`}
+          onClick={() => setMobilePane('results')}
+        >
+          Results
+        </button>
       </div>
 
-      {/* Notices: host action, notepad toggle, partner Run/Submit live status */}
-      {(hostNotice || notepadNotice || partnerRunStatus) && (
-        <div className="study-status-strip">
-          {hostNotice && <span className="muted-inline">{hostNotice}</span>}
-          {notepadNotice && (
-            <span className="muted-inline">· {notepadNotice}</span>
-          )}
-          {partnerRunStatus && (
-            <span
-              className={`partner-run-pill partner-run-${partnerRunStatus.state}`}
-            >
-              <span
-                className="participant-dot"
-                style={{ backgroundColor: partnerRunStatus.color || '#4fc1ff' }}
-              />
-              <strong>{partnerRunStatus.name}:</strong>{' '}
-              {partnerRunStatus.summary}
-            </span>
-          )}
-        </div>
-      )}
-
-      <div className="workspace-split study-workspace-split">
+      <div
+        className={`resizable-workspace ${
+          questionCollapsed ? 'question-collapsed' : ''
+        }`}
+        ref={workspaceRef}
+      >
         {/* Left Pane: Scoped Read-Only Problem Statement */}
-        <aside className="problem-pane">
-          <div className="problem-header">
-            <h1 className="problem-detail-title">{problem.title}</h1>
+        <aside
+          className="problem-pane"
+          style={
+            questionCollapsed ? undefined : { flexBasis: `${leftPercent}%` }
+          }
+        >
+          <div className="problem-pane-top">
             <div className="badge-row">
               <span
                 className={`badge badge-diff-${problem.difficulty.toLowerCase()}`}
@@ -970,6 +1039,19 @@ export default function StudyRoomPage() {
                 <span className="badge badge-neutral">any order</span>
               )}
             </div>
+            <button
+              type="button"
+              className="btn-ghost collapse-question-btn"
+              onClick={toggleQuestionCollapsed}
+              title="Collapse question panel"
+              aria-label="Collapse question panel"
+            >
+              &laquo;
+            </button>
+          </div>
+
+          <div className="problem-header" style={{ marginBottom: 10 }}>
+            <h1 className="problem-detail-title">{problem.title}</h1>
           </div>
 
           <p className="ai-disclaimer" style={{ marginBottom: 12 }}>
@@ -1023,17 +1105,57 @@ export default function StudyRoomPage() {
           )}
         </aside>
 
+        {/* Draggable vertical divider between Question and Editor (double-click resets) */}
+        {!questionCollapsed && (
+          <div
+            className="split-divider-v"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize question and editor panels"
+            title="Drag to resize · Double-click to reset"
+            onPointerDown={startColDrag}
+            onDoubleClick={resetLeftSplit}
+          />
+        )}
+
         {/* Right Pane: Collaborative Monaco Editor + Optional Shared Notepad + Runner */}
-        <section className="editor-pane">
+        <section className="editor-pane" ref={editorColumnRef}>
           <div className="editor-toolbar">
             <div className="editor-tab">
+              {questionCollapsed && (
+                <button
+                  type="button"
+                  className="btn-secondary show-question-btn"
+                  onClick={toggleQuestionCollapsed}
+                  title="Show question panel"
+                >
+                  &raquo; Question
+                </button>
+              )}
               <span className="editor-tab-dot" />
               <span>
                 {problem.functionName
                   ? `${problem.functionName}.js`
                   : 'solution.js'}
               </span>
-              <span className="badge badge-size">Shared · Yjs</span>
+              {partnerRunStatus && (
+                <span
+                  className={`partner-run-pill partner-run-${partnerRunStatus.state}`}
+                >
+                  <span
+                    className="participant-dot"
+                    style={{
+                      backgroundColor: partnerRunStatus.color || '#4fc1ff',
+                    }}
+                  />
+                  <strong>{partnerRunStatus.name}:</strong>{' '}
+                  {partnerRunStatus.summary}
+                </span>
+              )}
+              {hostNotice && <span className="muted-inline">{hostNotice}</span>}
+              {!hostNotice && notepadNotice && (
+                <span className="muted-inline">{notepadNotice}</span>
+              )}
             </div>
 
             <div className="editor-toolbar-actions">
@@ -1076,7 +1198,21 @@ export default function StudyRoomPage() {
             />
           </div>
 
-          <div className="runner-drawer">
+          {/* Draggable horizontal divider between Editor and Results (double-click resets) */}
+          <div
+            className="split-divider-h"
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Resize editor and results panels"
+            title="Drag to resize · Double-click to reset"
+            onPointerDown={startRowDrag}
+            onDoubleClick={resetDrawerSplit}
+          />
+
+          <div
+            className="runner-drawer"
+            style={{ flexBasis: `${drawerPercent}%` }}
+          >
             <div className="drawer-tabs" role="tablist">
               <button
                 type="button"

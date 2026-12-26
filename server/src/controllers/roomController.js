@@ -74,7 +74,7 @@ export async function createRoom(req, res, next) {
     }
 
     const roomCode = await generateUniqueRoomCode();
-    const initialCode = problem.starterCode || '';
+    const initialCode = String(problem.starterCode || '').replace(/\r\n|\r/g, '\n');
 
     // Initialize Yjs CRDT state with starterCode so first sync is immediately consistent
     const ydoc = new Y.Doc();

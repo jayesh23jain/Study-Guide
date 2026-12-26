@@ -40,11 +40,170 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
-/* Full-height VS Code shell: top bar, scrollable workspace, thin status bar */
+/* Full-viewport VS Code shell: slim left Activity Bar + main workspace (no top navbar or bottom status bar) */
 .app-shell {
-  min-height: 100%;
+  height: 100vh;
+  height: 100dvh;
+  width: 100%;
+  overflow: hidden;
+  display: flex;
+  flex-direction: row;
+}
+
+/* Slim Left Sidebar (VS Code Activity Bar) */
+.sidebar {
+  width: 58px;
+  flex-shrink: 0;
+  height: 100%;
+  background-color: var(--bg-chrome);
+  border-right: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 0 12px;
+  z-index: 40;
+}
+
+.sidebar-top,
+.sidebar-nav,
+.sidebar-bottom {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.sidebar-logo {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  margin-bottom: 6px;
+  text-decoration: none;
+  border-radius: 8px;
+}
+
+.sidebar-logo:hover {
+  background-color: var(--bg-hover);
+}
+
+.sidebar-item {
+  position: relative;
+  width: 42px;
+  height: 40px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  text-decoration: none;
+  cursor: pointer;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.sidebar-item:hover {
+  color: var(--text-bright);
+  background-color: var(--bg-hover);
+}
+
+.sidebar-item.active {
+  color: var(--accent-coral);
+  background-color: var(--accent-coral-soft);
+}
+
+/* Coral active accent bar on the left edge */
+.sidebar-item.active::before {
+  content: '';
+  position: absolute;
+  left: -8px;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background-color: var(--accent-coral);
+}
+
+.sidebar-mobile-label {
+  display: none;
+  font-size: 0.65rem;
+  line-height: 1;
+  font-weight: 500;
+}
+
+.sidebar-status-btn {
+  height: 30px;
+}
+
+.sidebar-user-chip {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  width: 100%;
+  padding: 2px 4px;
+}
+
+.sidebar-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background-color: var(--accent-coral-soft);
+  border: 1px solid rgba(255, 107, 107, 0.55);
+  color: var(--accent-coral);
+  display: inline-grid;
+  place-items: center;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.sidebar-user-short {
+  max-width: 50px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.64rem;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.sidebar-logout-btn:hover {
+  color: var(--status-err);
+}
+
+/* Hover tooltips popping cleanly to the right of the slim left sidebar */
+.sidebar [data-tooltip]::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  left: calc(100% + 10px);
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 5px 9px;
+  border-radius: 5px;
+  background-color: #111318;
+  border: 1px solid var(--border-strong);
+  color: var(--text-bright);
+  font-size: 0.75rem;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+  z-index: 60;
+}
+
+.sidebar [data-tooltip]:hover::after,
+.sidebar [data-tooltip]:focus-visible::after {
+  opacity: 1;
 }
 
 /* Top Navigation Bar */
@@ -159,13 +318,17 @@ body,
   background-color: var(--status-err);
 }
 
-/* Main Workspace — stretches full width so split-pane editor fills the viewport */
+/* Main Workspace — full height beside sidebar; normal pages scroll here, split pages fill 100% with zero page scroll */
 .main-content {
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  height: 100%;
   width: 100%;
   display: flex;
   flex-direction: column;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .page-container {
@@ -1792,9 +1955,10 @@ body,
 
 /* Dedicated Zero-Page-Scroll Dry Run Mode Layout */
 .dry-run-workspace {
-  height: calc(100vh - 74px);
-  height: calc(100dvh - 74px);
-  max-height: calc(100vh - 74px);
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  max-height: 100%;
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -2580,25 +2744,225 @@ body,
 }
 
 /* ================================
-   Phase 9: Study Together (Socket.IO + Yjs)
+   Zero-Scroll Resizable Workspace (Problem + Study Room)
+   ================================ */
+
+.workspace-page-shell {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.workspace-page-shell.is-dragging-col {
+  user-select: none;
+  cursor: col-resize;
+}
+
+.workspace-page-shell.is-dragging-row {
+  user-select: none;
+  cursor: row-resize;
+}
+
+.resizable-workspace {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  overflow: hidden;
+}
+
+.resizable-workspace.question-collapsed .problem-pane {
+  display: none;
+}
+
+.resizable-workspace .problem-pane {
+  flex: 0 0 42%;
+  min-width: 240px;
+  min-height: 0;
+  height: 100%;
+  padding: 18px 20px;
+  overflow-y: auto;
+  background-color: var(--bg-panel);
+  border-right: none;
+}
+
+.resizable-workspace .editor-pane {
+  flex: 1 1 0%;
+  min-width: 280px;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background-color: var(--bg-editor);
+}
+
+.resizable-workspace .editor-toolbar {
+  height: 42px;
+  flex-shrink: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.resizable-workspace .editor-area {
+  flex: 1 1 0%;
+  min-height: 100px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.resizable-workspace .runner-drawer {
+  flex: 0 0 38%;
+  min-height: 120px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--bg-panel);
+  border-top: none;
+}
+
+/* Draggable vertical & horizontal dividers (double-click resets) */
+.split-divider-v {
+  width: 6px;
+  flex-shrink: 0;
+  background-color: var(--border-subtle);
+  cursor: col-resize;
+  position: relative;
+  transition: background-color 0.15s ease;
+}
+
+.split-divider-v::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 2px;
+  transform: translateY(-50%);
+  width: 2px;
+  height: 28px;
+  border-radius: 2px;
+  background-color: var(--text-muted);
+  opacity: 0.45;
+}
+
+.split-divider-v:hover,
+.workspace-page-shell.is-dragging-col .split-divider-v {
+  background-color: var(--accent-coral);
+}
+
+.split-divider-v:hover::after,
+.workspace-page-shell.is-dragging-col .split-divider-v::after {
+  background-color: #181818;
+  opacity: 0.9;
+}
+
+.split-divider-h {
+  height: 6px;
+  flex-shrink: 0;
+  background-color: var(--border-subtle);
+  cursor: row-resize;
+  position: relative;
+  transition: background-color 0.15s ease;
+}
+
+.split-divider-h::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 2px;
+  transform: translateX(-50%);
+  height: 2px;
+  width: 28px;
+  border-radius: 2px;
+  background-color: var(--text-muted);
+  opacity: 0.45;
+}
+
+.split-divider-h:hover,
+.workspace-page-shell.is-dragging-row .split-divider-h {
+  background-color: var(--accent-coral);
+}
+
+.split-divider-h:hover::after,
+.workspace-page-shell.is-dragging-row .split-divider-h::after {
+  background-color: #181818;
+  opacity: 0.9;
+}
+
+.collapse-question-btn {
+  font-size: 0.9rem;
+  font-weight: 700;
+  padding: 2px 7px;
+  color: var(--text-muted);
+}
+
+.collapse-question-btn:hover {
+  color: var(--accent-coral);
+  background-color: var(--bg-hover);
+}
+
+.show-question-btn {
+  padding: 3px 9px;
+  font-size: 0.76rem;
+}
+
+/* Narrow-screen Question | Code | Results tab bar (hidden on desktop) */
+.mobile-pane-tabs {
+  display: none;
+  flex-shrink: 0;
+  background-color: var(--bg-chrome);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.mobile-pane-tab {
+  flex: 1;
+  padding: 10px 8px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.mobile-pane-tab.active {
+  color: var(--accent-coral);
+  border-bottom-color: var(--accent-coral);
+  background-color: var(--accent-coral-soft);
+}
+
+/* ================================
+   Phase 9: Study Together (Compact Single Header + Smart Cursors)
    ================================ */
 
 .study-room-shell {
   display: flex;
   flex-direction: column;
-  height: calc(100vh - 48px - 24px);
+  height: 100%;
   overflow: hidden;
 }
 
 .study-room-topbar {
+  min-height: 44px;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 8px 14px;
-  background-color: var(--bg-panel);
+  padding: 6px 12px;
+  background-color: var(--bg-chrome);
   border-bottom: 1px solid var(--border-subtle);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
 }
 
 .study-topbar-left,
@@ -2606,80 +2970,125 @@ body,
 .study-topbar-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.study-back-link {
+  margin-bottom: 0 !important;
+  font-size: 0.9rem;
+  padding: 2px 6px;
+  border-radius: 4px;
 }
 
 .study-room-title {
   font-weight: 600;
-  font-size: 0.9rem;
+  font-size: 0.88rem;
   color: var(--text-bright);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.study-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background-color: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.study-waiting-text {
+  font-size: 0.75rem;
 }
 
 .participant-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px 9px;
+  gap: 5px;
+  padding: 2px 8px;
   border-radius: 999px;
   border: 1px solid var(--border-strong);
   background-color: var(--bg-editor);
-  font-size: 0.76rem;
+  font-size: 0.74rem;
   color: var(--text-bright);
 }
 
 .participant-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   flex-shrink: 0;
-}
-
-.study-status-strip {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 6px 14px;
-  background-color: var(--bg-editor);
-  border-bottom: 1px solid var(--border-subtle);
-  flex-wrap: wrap;
 }
 
 .partner-run-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px 9px;
+  gap: 5px;
+  padding: 2px 8px;
   border-radius: 4px;
-  font-size: 0.76rem;
+  font-size: 0.73rem;
   background-color: var(--bg-panel);
   border: 1px solid var(--border-subtle);
   color: var(--text-bright);
+  white-space: nowrap;
 }
 
 .partner-run-passed {
-  border-color: rgba(115, 201, 145, 0.5);
+  border-color: rgba(78, 201, 176, 0.55);
   color: var(--status-ok);
 }
 
 .partner-run-failed,
 .partner-run-error,
 .partner-run-timeout {
-  border-color: rgba(244, 135, 113, 0.5);
+  border-color: rgba(244, 135, 113, 0.55);
   color: var(--status-err);
 }
 
-.study-workspace-split {
-  flex: 1;
-  min-height: 0;
-  height: auto;
+.collab-editor-mount {
+  position: relative;
+}
+
+.remote-cursor-tag {
+  position: absolute;
+  pointer-events: none;
+  z-index: 25;
+  color: #111318;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 3px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+
+.remote-cursor-dock {
+  position: absolute;
+  top: 8px;
+  right: 18px;
+  display: flex;
+  gap: 6px;
+  pointer-events: none;
+  z-index: 25;
+}
+
+.remote-cursor-tag-docked {
+  position: static;
 }
 
 .shared-notepad-panel {
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px 12px;
+  padding: 9px 12px;
   background-color: var(--bg-panel);
   border-bottom: 1px solid var(--border-strong);
 }
@@ -2705,11 +3114,11 @@ body,
 }
 
 .shared-notepad-textarea {
-  min-height: 110px;
-  max-height: 220px;
+  min-height: 96px;
+  max-height: 180px;
   resize: vertical;
-  font-family: var(--font-sans);
-  font-size: 0.86rem;
+  font-family: var(--font-ui);
+  font-size: 0.85rem;
   line-height: 1.5;
 }
 
@@ -2717,26 +3126,69 @@ body,
   border-left-color: #4fc1ff;
 }
 
+/* ================================
+   Responsive Narrow-Screen Layout
+   ================================ */
+
 @media (max-width: 860px) {
-  .workspace-split {
-    grid-template-columns: 1fr;
-    height: auto;
-  }
-
-  .problem-pane {
-    border-right: none;
-    border-bottom: 1px solid var(--border-subtle);
-  }
-
-  .editor-pane {
-    height: 760px;
-  }
-
   .form-grid-2 {
     grid-template-columns: 1fr;
   }
 
-  /* Narrow screens: stack code above variables, BOTH visible, zero page scroll */
+  /* Switch Problem & Study pages to Question | Code | Results tabs (never squeeze panes) */
+  .mobile-pane-tabs {
+    display: flex;
+  }
+
+  .split-divider-v,
+  .split-divider-h,
+  .collapse-question-btn,
+  .show-question-btn {
+    display: none !important;
+  }
+
+  .resizable-workspace {
+    flex-direction: column;
+  }
+
+  .resizable-workspace .problem-pane,
+  .resizable-workspace .editor-pane {
+    flex: 1 1 100% !important;
+    min-width: 0;
+    width: 100%;
+    height: 100%;
+  }
+
+  .mobile-pane-question .resizable-workspace.question-collapsed .problem-pane,
+  .mobile-pane-question .resizable-workspace .problem-pane {
+    display: block !important;
+  }
+
+  .mobile-pane-question .resizable-workspace .editor-pane {
+    display: none;
+  }
+
+  .mobile-pane-code .resizable-workspace .problem-pane,
+  .mobile-pane-code .resizable-workspace .runner-drawer {
+    display: none;
+  }
+
+  .mobile-pane-code .resizable-workspace .editor-area {
+    flex: 1 1 100% !important;
+  }
+
+  .mobile-pane-results .resizable-workspace .problem-pane,
+  .mobile-pane-results .resizable-workspace .editor-area,
+  .mobile-pane-results .resizable-workspace .shared-notepad-panel {
+    display: none;
+  }
+
+  .mobile-pane-results .resizable-workspace .runner-drawer {
+    flex: 1 1 100% !important;
+    min-height: 0;
+  }
+
+  /* Narrow screens Dry Run: stack code above variables, BOTH visible, zero page scroll */
   .dry-run-panes {
     flex-direction: column;
   }
@@ -2767,5 +3219,88 @@ body,
 
   .dry-key-hint {
     display: none;
+  }
+}
+
+/* Narrow-screen bottom navigation bar (<= 768px): keeps Log out cleanly reachable */
+@media (max-width: 768px) {
+  .app-shell {
+    flex-direction: column-reverse;
+  }
+
+  .sidebar {
+    width: 100%;
+    height: 56px;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 6px;
+    border-right: none;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .sidebar-top {
+    flex-direction: row;
+    width: auto;
+    flex: 1;
+    justify-content: space-around;
+    gap: 2px;
+  }
+
+  .sidebar-logo {
+    display: none;
+  }
+
+  .sidebar-nav {
+    flex-direction: row;
+    width: 100%;
+    justify-content: space-around;
+    gap: 2px;
+  }
+
+  .sidebar-bottom {
+    flex-direction: row;
+    width: auto;
+    gap: 2px;
+    padding-left: 4px;
+    border-left: 1px solid var(--border-subtle);
+  }
+
+  .sidebar-item {
+    width: auto;
+    min-width: 44px;
+    height: 46px;
+    padding: 4px 6px;
+  }
+
+  .sidebar-item.active::before {
+    left: 6px;
+    right: 6px;
+    top: -5px;
+    bottom: auto;
+    width: auto;
+    height: 2px;
+    border-radius: 0 0 2px 2px;
+  }
+
+  .sidebar-mobile-label {
+    display: block;
+  }
+
+  .sidebar-user-chip {
+    display: none;
+  }
+
+  .sidebar-status-btn {
+    min-width: 24px;
+    padding: 4px;
+  }
+
+  .sidebar [data-tooltip]::after {
+    display: none;
+  }
+
+  .page-container {
+    padding: 20px 14px;
   }
 }

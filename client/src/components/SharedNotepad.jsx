@@ -31,7 +31,7 @@ export default function SharedNotepad({
   }, [ydoc]);
 
   function handleChange(e) {
-    const nextValue = e.target.value;
+    const nextValue = String(e.target.value || '').replace(/\r\n|\r/g, '\n');
     setText(nextValue);
 
     if (!ydoc) return;

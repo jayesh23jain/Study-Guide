@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Outlet } from 'react-router-dom';
-import Navbar from '../components/Navbar.jsx';
+import Sidebar from '../components/Sidebar.jsx';
 import SessionExpiredModal from '../components/SessionExpiredModal.jsx';
 
 export default function AppLayout() {
@@ -33,7 +33,12 @@ export default function AppLayout() {
 
   return (
     <div className="app-shell">
-      <Navbar loading={loading} health={health} error={error} />
+      <Sidebar
+        loading={loading}
+        health={health}
+        error={error}
+        onRecheckHealth={checkHealth}
+      />
 
       <main className="main-content">
         <Outlet context={{ health, loading, error, checkHealth }} />
@@ -41,16 +46,6 @@ export default function AppLayout() {
 
       {/* Non-destructive re-login modal keeps Monaco Editor state intact if JWT expires */}
       <SessionExpiredModal />
-
-      <footer className="status-bar">
-        <span>
-          <span className="status-bar-accent">Phase 9</span> · Study Together
-        </span>
-        <span>
-          JS (v1) · MongoDB:{' '}
-          {loading ? 'checking' : health?.database || 'unreachable'}
-        </span>
-      </footer>
     </div>
   );
 }

@@ -11,6 +11,7 @@ import DryRunPlayer, {
   DryRunInspector,
 } from '../components/DryRunPlayer.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
+import { useWorkspaceLayout } from '../utils/useWorkspaceLayout.js';
 import { authFetch, getStoredToken } from '../utils/authFetch.js';
 import {
   clearNotesDraft,
@@ -145,6 +146,22 @@ export default function ProblemDetailPage() {
 
   // Phase 9 Study Together button state
   const [creatingRoom, setCreatingRoom] = useState(false);
+
+  // Persistent resizable split layout & narrow-screen pane switcher
+  const {
+    workspaceRef,
+    editorColumnRef,
+    leftPercent,
+    drawerPercent,
+    questionCollapsed,
+    toggleQuestionCollapsed,
+    draggingAxis,
+    startColDrag,
+    startRowDrag,
+    resetLeftSplit,
+    resetDrawerSplit,
+  } = useWorkspaceLayout();
+  const [mobilePane, setMobilePane] = useState('question'); // 'question' | 'code' | 'results'
 
   // Phase 3 Dry Run state & dedicated full-viewport layout state
   const [dryRunMode, setDryRunMode] = useState(false);
@@ -1224,6 +1241,7 @@ export default function ProblemDetailPage() {
     setRunning(true);
     setActiveMode('run');
     setBottomTab('result');
+    setMobilePane('results');
 
     const userExec = await runCodeInWorker({
       code,
@@ -1346,6 +1364,7 @@ export default function ProblemDetailPage() {
 
     setActiveMode('submit');
     setBottomTab('result');
+    setMobilePane('results');
 
     const storedTests = problem.tests || [];
     const seedTests = problem.seedTests || [];
@@ -1967,42 +1986,88 @@ export default function ProblemDetailPage() {
   }
 
   return (
-    <div className="workspace-split">
-      {/* Left Pane: Problem Description & Staged Test Generation Status */}
-      <aside className="problem-pane">
-        <div className="problem-pane-top">
-          {problem.isEasierProblem && parentProblemSlug ? (
-            <Link
-              to={`/problems/${encodeURIComponent(parentProblemSlug)}`}
-              className="btn-secondary back-to-problem-btn"
-            >
-              &larr; Back to your problem
-            </Link>
-          ) : (
-            <Link to="/problems" className="back-link">
-              &larr; All Problems
-            </Link>
-          )}
+    <div
+      className={`workspace-page-shell ${
+        draggingAxis ? `is-dragging-${draggingAxis}` : ''
+      } mobile-pane-${mobilePane}`}
+    >
+      {/* Narrow-screen pane switcher (<= 860px): avoids squeezing question, editor & results */}
+      <div className="mobile-pane-tabs" role="tablist" aria-label="Workspace sections">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobilePane === 'question'}
+          className={`mobile-pane-tab ${mobilePane === 'question' ? 'active' : ''}`}
+          onClick={() => setMobilePane('question')}
+        >
+          Question
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobilePane === 'code'}
+          className={`mobile-pane-tab ${mobilePane === 'code' ? 'active' : ''}`}
+          onClick={() => setMobilePane('code')}
+        >
+          Code
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobilePane === 'results'}
+          className={`mobile-pane-tab ${mobilePane === 'results' ? 'active' : ''}`}
+          onClick={() => setMobilePane('results')}
+        >
+          <span>Results</span>
+          {resultTabDot && <span className={`status-dot ${resultTabDot}`} />}
+        </button>
+      </div>
 
-          {!problem.isEasierProblem && (
+      <div
+        className={`resizable-workspace ${
+          questionCollapsed ? 'question-collapsed' : ''
+        }`}
+        ref={workspaceRef}
+      >
+        {/* Left Pane: Problem Description & Staged Test Generation Status */}
+        <aside
+          className="problem-pane"
+          style={
+            questionCollapsed ? undefined : { flexBasis: `${leftPercent}%` }
+          }
+        >
+          <div className="problem-pane-top">
+            {problem.isEasierProblem && parentProblemSlug ? (
+              <Link
+                to={`/problems/${encodeURIComponent(parentProblemSlug)}`}
+                className="btn-secondary back-to-problem-btn"
+              >
+                &larr; Back to your problem
+              </Link>
+            ) : (
+              <Link to="/problems" className="back-link">
+                &larr; All Problems
+              </Link>
+            )}
+
             <div className="problem-pane-actions">
-              {user && (
+              {!problem.isEasierProblem && user && (
                 <button
                   type="button"
                   className="btn-secondary"
                   disabled={creatingRoom}
                   onClick={handleStartStudyRoom}
                 >
-                  {creatingRoom ? 'Creating room...' : 'Study Together'}
+                  {creatingRoom ? 'Creating...' : 'Study Together'}
                 </button>
               )}
-              {problem.source === 'user' && (
+              {!problem.isEasierProblem && problem.source === 'user' && (
                 <>
                   <Link
                     to={`/problems/${problem.slug}/edit`}
                     className="btn-secondary"
                   >
-                    Edit Problem
+                    Edit
                   </Link>
                   <button
                     type="button"
@@ -2010,13 +2075,21 @@ export default function ProblemDetailPage() {
                     disabled={deleting}
                     onClick={handleDeleteProblem}
                   >
-                    {deleting ? 'Deleting...' : 'Delete'}
+                    {deleting ? '...' : 'Delete'}
                   </button>
                 </>
               )}
+              <button
+                type="button"
+                className="btn-ghost collapse-question-btn"
+                onClick={toggleQuestionCollapsed}
+                title="Collapse question panel"
+                aria-label="Collapse question panel"
+              >
+                &laquo;
+              </button>
             </div>
-          )}
-        </div>
+          </div>
 
         {/* Phase 7: Warm-up context / solved banner (always offers Back to your problem) */}
         {problem.isEasierProblem && parentProblemSlug && (
@@ -2405,10 +2478,37 @@ export default function ProblemDetailPage() {
         />
       </aside>
 
+      {/* Draggable vertical divider between Question and Editor (double-click resets) */}
+      {!questionCollapsed && (
+        <div
+          className="split-divider-v"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize question and editor panels"
+          title="Drag to resize · Double-click to reset"
+          onPointerDown={startColDrag}
+          onDoubleClick={resetLeftSplit}
+        />
+      )}
+
       {/* Right Pane: Monaco Editor + Test Input / Result Drawer */}
-      <section className="editor-pane" aria-label="Code editor and runner">
+      <section
+        className="editor-pane"
+        ref={editorColumnRef}
+        aria-label="Code editor and runner"
+      >
         <div className="editor-toolbar">
           <div className="editor-tab">
+            {questionCollapsed && (
+              <button
+                type="button"
+                className="btn-secondary show-question-btn"
+                onClick={toggleQuestionCollapsed}
+                title="Show question panel"
+              >
+                &raquo; Question
+              </button>
+            )}
             <span className="editor-tab-dot" />
             <span>{fileName}</span>
             <span className="editor-lang">JavaScript</span>
@@ -2492,7 +2592,21 @@ export default function ProblemDetailPage() {
           />
         </div>
 
-        <div className="runner-drawer">
+        {/* Draggable horizontal divider between Editor and Results (double-click resets) */}
+        <div
+          className="split-divider-h"
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="Resize editor and results panels"
+          title="Drag to resize · Double-click to reset"
+          onPointerDown={startRowDrag}
+          onDoubleClick={resetDrawerSplit}
+        />
+
+        <div
+          className="runner-drawer"
+          style={{ flexBasis: `${drawerPercent}%` }}
+        >
           <div className="drawer-tabs" role="tablist">
             <button
               type="button"
@@ -2614,6 +2728,7 @@ export default function ProblemDetailPage() {
           )}
         </div>
       </section>
+      </div>
     </div>
   );
 }
