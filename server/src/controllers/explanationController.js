@@ -1,7 +1,12 @@
 import mongoose from 'mongoose';
 import Problem from '../models/Problem.js';
 import Attempt from '../models/Attempt.js';
-import { callOllamaChat, HintServiceError } from '../services/ollamaClient.js';
+import { callGroqChat, GroqServiceError } from '../services/groqClient.js';
+import {
+  getUserAiHelpQuota,
+  refundUserAiHelpQuota,
+  reserveUserAiHelpQuota,
+} from '../utils/aiHelpQuota.js';
 
 const MAX_PASSED_CODE_CHARS = 8000;
 
@@ -34,8 +39,8 @@ function parseExplanationJson(rawText) {
   }
 
   if (!parsed || typeof parsed !== 'object') {
-    throw new HintServiceError(
-      'Ollama returned an unreadable explanation format. Please try again.',
+    throw new GroqServiceError(
+      'Groq returned an unreadable explanation format. Please try again.',
       502,
       'EXPLANATION_PARSE_ERROR'
     );
@@ -49,8 +54,8 @@ function parseExplanationJson(rawText) {
   const spaceComplexity = String(parsed.spaceComplexity || '').trim();
 
   if (!idea || steps.length === 0 || !timeComplexity || !spaceComplexity) {
-    throw new HintServiceError(
-      'Ollama returned an incomplete explanation. Please try again.',
+    throw new GroqServiceError(
+      'Groq returned an incomplete explanation. Please try again.',
       502,
       'EXPLANATION_INCOMPLETE'
     );
@@ -66,12 +71,12 @@ function parseExplanationJson(rawText) {
 
 /**
  * Generates a structured explanation of the user's passing JavaScript code
- * using local Ollama ONLY (never calls Gemini, never sends referenceSolution).
+ * using Groq ONLY (never calls Gemini, never sends referenceSolution).
  */
-export async function generateExplanationFromOllama({
+export async function generateExplanationFromGroq({
   problem,
   passedCode,
-  callOllamaImpl = callOllamaChat,
+  callGroqImpl = callGroqChat,
 }) {
   const signature = problem.functionName
     ? `${problem.functionName}(${(problem.params || []).map((p) => `${p.name}: ${p.type}`).join(', ')})${problem.returnType ? ` -> ${problem.returnType}` : ''}`
@@ -108,19 +113,19 @@ Rules:
     .filter(Boolean)
     .join('\n\n');
 
-  const { content, model, durationMs } = await callOllamaImpl({
+  const { content, model, durationMs } = await callGroqImpl({
     systemPrompt,
     userPrompt,
     temperature: 0.2,
-    numPredict: 700,
-    format: 'json',
+    maxCompletionTokens: 800,
+    jsonMode: true,
   });
 
   const parsed = parseExplanationJson(content);
 
   return {
     ...parsed,
-    provider: 'ollama',
+    provider: 'groq',
     model,
     durationMs,
   };
@@ -128,14 +133,14 @@ Rules:
 
 /**
  * POST /api/explanations
- * Phase 8: Explains the user's saved `passedCode` using local Ollama ONLY.
+ * Phase 8: Explains the user's saved `passedCode` using Groq ONLY.
  * Rules enforced:
  * 1. Unlocked ONLY when attempt.status === 'passed' (full tests passed).
  * 2. Explains `attempt.passedCode` (never unsubmitted editor code or referenceSolution).
  * 3. For older passed attempts without `passedCode`, returns 409 asking user to Submit again.
- * 4. Reuses saved explanation when `explainedCode === passedCode` (0 Ollama calls);
+ * 4. Reuses saved explanation when `explainedCode === passedCode` (0 Groq calls, does NOT count against daily quota);
  *    flags `outdated: true` if a later passing solution differs so UI can offer Regenerate.
- * 5. Never calls Gemini, not even as a fallback; returns 503 if Ollama is offline.
+ * 5. Enforces per-user AI_HELP_DAILY_LIMIT; never falls back to Gemini.
  */
 export async function requestExplanation(req, res, next) {
   try {
@@ -201,24 +206,45 @@ export async function requestExplanation(req, res, next) {
     const isOutdated = hasExisting && explainedCode !== passedCode;
 
     // Rule 2: Reuse saved explanation when present and regenerate was not requested
+    // Saved results NEVER count against AI_HELP_DAILY_LIMIT.
     if (hasExisting && !regenerate) {
       if (!attempt.explanationViewed) {
         attempt.explanationViewed = true;
         await attempt.save();
       }
+      const quota = await getUserAiHelpQuota(req.user._id);
       return res.json({
         explanation: existing,
         reused: true,
         outdated: isOutdated,
         attemptId: attempt._id,
+        quota,
       });
     }
 
-    // Generate explanation for attempt.passedCode via local Ollama ONLY
-    const generated = await generateExplanationFromOllama({
-      problem,
-      passedCode,
-    });
+    // Enforce per-user daily AI help limit BEFORE calling Groq
+    const reservation = await reserveUserAiHelpQuota(req.user._id);
+    if (!reservation.allowed) {
+      return res.status(429).json({
+        error: `Daily AI help limit reached (${reservation.quota.limit}/${reservation.quota.limit} used today). Saved hints and explanations remain available. Limit resets at midnight UTC.`,
+        code: 'AI_HELP_DAILY_LIMIT_REACHED',
+        quota: reservation.quota,
+      });
+    }
+
+    // Generate explanation for attempt.passedCode via Groq ONLY
+    let generated;
+    try {
+      generated = await generateExplanationFromGroq({
+        problem,
+        passedCode,
+      });
+    } catch (err) {
+      // Never burn daily quota when Groq fails (429, wrong key, unavailable model, etc.)
+      await refundUserAiHelpQuota(req.user._id).catch(() => {});
+      err.quota = await getUserAiHelpQuota(req.user._id).catch(() => reservation.quota);
+      throw err;
+    }
 
     const explanationEntry = {
       idea: generated.idea,
@@ -226,7 +252,7 @@ export async function requestExplanation(req, res, next) {
       timeComplexity: generated.timeComplexity,
       spaceComplexity: generated.spaceComplexity,
       explainedCode: passedCode,
-      provider: 'ollama',
+      provider: 'groq',
       model: generated.model,
       createdAt: new Date(),
     };
@@ -242,6 +268,7 @@ export async function requestExplanation(req, res, next) {
       outdated: false,
       attemptId: attempt._id,
       durationMs: generated.durationMs,
+      quota: reservation.quota,
     });
   } catch (error) {
     next(error);

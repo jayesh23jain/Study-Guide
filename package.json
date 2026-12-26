@@ -1,0 +1,15 @@
+{
+  "name": "study-guide",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Coding practice workspace with Web Worker test runner, visual dry run, Groq hints/explanations, Gemini import, and Yjs + Socket.IO Study Together rooms.",
+  "scripts": {
+    "build": "npm --prefix server install && npm --prefix client install && npm --prefix client run build",
+    "start": "node server/src/index.js",
+    "seed": "npm --prefix server run seed",
+    "test": "node --test tests/groqHintsAndExplanations.test.mjs tests/warmupRngAndRetry.test.mjs tests/warmupBackButton.test.mjs tests/studyRoomRejoinNewLink.test.mjs tests/phase10RateLimitsAndDeploy.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

@@ -23,6 +23,7 @@ export default function StudyLobbyPage() {
   const [creating, setCreating] = useState(false);
   const [deletingCode, setDeletingCode] = useState(null);
   const [error, setError] = useState(null);
+  const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
     if (!user) return;
@@ -59,7 +60,7 @@ export default function StudyLobbyPage() {
     return () => {
       cancelled = true;
     };
-  }, [user]);
+  }, [user, reloadTick]);
 
   async function handleCreateRoom(e) {
     e.preventDefault();
@@ -169,7 +170,14 @@ export default function StudyLobbyPage() {
       {error && (
         <div className="status-banner error" role="alert" style={{ marginBottom: 16 }}>
           <span className="status-dot err" />
-          <span>{error}</span>
+          <span style={{ flex: 1 }}>{error}</span>
+          <button
+            type="button"
+            className="btn-secondary stage-retry-btn"
+            onClick={() => setReloadTick((n) => n + 1)}
+          >
+            Retry
+          </button>
         </div>
       )}
 

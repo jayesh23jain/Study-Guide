@@ -128,7 +128,7 @@ export default function ProblemDetailPage() {
   const [hintRequesting, setHintRequesting] = useState(false);
   const [hintRequestLevel, setHintRequestLevel] = useState(null);
   const [hintRetryingLevel, setHintRetryingLevel] = useState(null);
-  const [hintFallbackNotice, setHintFallbackNotice] = useState(null);
+  const [aiHelpQuota, setAiHelpQuota] = useState(null);
   const [hintError, setHintError] = useState(null);
   const [lastFailedTest, setLastFailedTest] = useState(null);
 
@@ -138,7 +138,7 @@ export default function ProblemDetailPage() {
   const [easierProgress, setEasierProgress] = useState('');
   const [easierError, setEasierError] = useState(null);
 
-  // Phase 8 Explanation after success state (local Ollama only)
+  // Phase 8 Explanation after success state (Groq only)
   const [explanation, setExplanation] = useState(null);
   const [explanationLoading, setExplanationLoading] = useState(false);
   const [explanationError, setExplanationError] = useState(null);
@@ -607,7 +607,6 @@ export default function ProblemDetailPage() {
     setNotesSaveMessage('');
     setHints([]);
     setHintsUsed(0);
-    setHintFallbackNotice(null);
     setHintError(null);
     setLastFailedTest(null);
     setEasierOfferUnlocked(false);
@@ -752,7 +751,6 @@ export default function ProblemDetailPage() {
       setNotesSaveMessage('');
       setHints([]);
       setHintsUsed(0);
-      setHintFallbackNotice(null);
       setHintError(null);
       setLastFailedTest(null);
       setEasierOfferUnlocked(false);
@@ -788,8 +786,18 @@ export default function ProblemDetailPage() {
         let serverNotes = '';
         let serverNotesUpdatedAt = null;
 
-        // Restore reopened attempt (?attempt=<id>) OR current active attempt when logged in
+        // Restore reopened attempt (?attempt=<id>) OR current active attempt when logged in,
+        // and fetch the user's remaining daily AI help quota (does not consume quota).
         if (user) {
+          authFetch('/api/hints/quota')
+            .then((r) => (r.ok ? r.json() : null))
+            .then((qData) => {
+              if (!cancelled && qData?.quota) {
+                setAiHelpQuota(qData.quota);
+              }
+            })
+            .catch(() => {});
+
           const attemptUrl = attemptIdFromQuery
             ? `/api/attempts/${encodeURIComponent(attemptIdFromQuery)}`
             : `/api/attempts/active/${encodeURIComponent(loaded.slug)}`;
@@ -1654,6 +1662,9 @@ export default function ProblemDetailPage() {
       });
 
       const data = await res.json().catch(() => ({}));
+      if (data.quota) {
+        setAiHelpQuota(data.quota);
+      }
       if (!res.ok) {
         throw new Error(data.error || `Hint request failed (HTTP ${res.status}).`);
       }
@@ -1661,7 +1672,6 @@ export default function ProblemDetailPage() {
       if (data.attemptId) {
         activeAttemptIdRef.current = data.attemptId;
       }
-      setHintFallbackNotice(data.fallbackNotice || null);
       setHints(Array.isArray(data.hints) ? data.hints : []);
       setHintsUsed(Number(data.hintsUsed) || 0);
       setActiveAttempt((prev) =>
@@ -1687,7 +1697,7 @@ export default function ProblemDetailPage() {
   }
 
   /**
-   * Phase 8: Requests or reuses the saved Ollama explanation for `attempt.passedCode`.
+   * Phase 8: Requests or reuses the saved Groq explanation for `attempt.passedCode`.
    * Never calls Gemini. Never explains unsubmitted editor code.
    */
   async function handleGenerateExplanation(regenerate = false) {
@@ -1708,6 +1718,9 @@ export default function ProblemDetailPage() {
       });
 
       const data = await res.json().catch(() => ({}));
+      if (data.quota) {
+        setAiHelpQuota(data.quota);
+      }
       if (!res.ok) {
         throw new Error(
           data.error || `Could not generate explanation (HTTP ${res.status}).`
@@ -2678,10 +2691,10 @@ export default function ProblemDetailPage() {
               hints={hints}
               hintsUsed={hintsUsed}
               lastFailedTest={lastFailedTest}
+              aiHelpQuota={aiHelpQuota}
               requesting={hintRequesting}
               requestingLevel={hintRequestLevel}
               retryingLevel={hintRetryingLevel}
-              fallbackNotice={hintFallbackNotice}
               error={hintError}
               onRequestHint={handleRequestHint}
               onRetryHint={(lvl, q) =>
@@ -2696,6 +2709,7 @@ export default function ProblemDetailPage() {
               passedCode={savedPassedCode}
               explanation={explanation}
               explanationOutdated={explanationOutdated}
+              aiHelpQuota={aiHelpQuota}
               loading={explanationLoading}
               error={explanationError}
               canDryRun={Boolean(problem.functionName && savedPassedCode.trim())}

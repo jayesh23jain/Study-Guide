@@ -61,6 +61,7 @@ export default function HistoryPage() {
   const [searchText, setSearchText] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+  const [reloadTick, setReloadTick] = useState(0);
   const [deletingId, setDeletingId] = useState(null);
 
   useEffect(() => {
@@ -103,7 +104,7 @@ export default function HistoryPage() {
     return () => {
       cancelled = true;
     };
-  }, [user, statusFilter, difficultyFilter, hasNotesOnly, searchText]);
+  }, [user, statusFilter, difficultyFilter, hasNotesOnly, searchText, reloadTick]);
 
   async function handleDelete(attemptId) {
     const confirmed = window.confirm('Delete this saved attempt from History?');
@@ -240,9 +241,16 @@ export default function HistoryPage() {
 
       {!loading && error && (
         <div className="panel">
-          <div className="status-banner error">
+          <div className="status-banner error" role="alert">
             <span className="status-dot err" />
-            <span>{error}</span>
+            <span style={{ flex: 1 }}>{error}</span>
+            <button
+              type="button"
+              className="btn-secondary stage-retry-btn"
+              onClick={() => setReloadTick((n) => n + 1)}
+            >
+              Retry
+            </button>
           </div>
         </div>
       )}

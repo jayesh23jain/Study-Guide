@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import ProblemForm from '../components/ProblemForm.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
@@ -9,6 +9,23 @@ export default function AddProblemPage() {
   const navigate = useNavigate();
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState(null);
+  const [geminiQuota, setGeminiQuota] = useState(null);
+
+  useEffect(() => {
+    if (!user) return;
+    let cancelled = false;
+    authFetch('/api/ai/quota')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data?.quota) {
+          setGeminiQuota(data.quota);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [user]);
 
   async function handleCreate(payload) {
     setSubmitting(true);
@@ -87,6 +104,27 @@ export default function AddProblemPage() {
             or edit any field and constraint, then save to automatically create
             verified tests.
           </p>
+          {geminiQuota?.user && (
+            <div className="badge-row" style={{ marginTop: 8 }}>
+              <span
+                className={`badge ai-quota-badge ${
+                  geminiQuota.user.remaining <= 0 || geminiQuota.app?.remaining <= 0
+                    ? 'ai-quota-empty'
+                    : ''
+                }`}
+                title="Daily Gemini import/test limit (resets midnight UTC)"
+              >
+                {geminiQuota.user.remaining} / {geminiQuota.user.limit} Gemini
+                requests left today
+              </span>
+              {geminiQuota.app && (
+                <span className="muted-inline">
+                  App-wide remaining: {geminiQuota.app.remaining} /{' '}
+                  {geminiQuota.app.limit}
+                </span>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

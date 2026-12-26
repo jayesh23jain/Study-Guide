@@ -22,6 +22,26 @@ const userSchema = new mongoose.Schema(
       required: true,
       select: false,
     },
+    // Daily AI help quota tracking (shared by Phase 6 hints & Phase 8 explanations)
+    aiHelpUsageDate: {
+      type: String,
+      default: '',
+    },
+    aiHelpUsageCount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    // Daily Gemini quota tracking (question import, tests, warm-ups)
+    geminiUsageDate: {
+      type: String,
+      default: '',
+    },
+    geminiUsageCount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
   },
   { timestamps: true }
 );

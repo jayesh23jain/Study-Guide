@@ -28,17 +28,24 @@ function formatTime(value) {
   }
 }
 
-function formatProviderLabel(provider) {
-  if (provider === 'gemini') return 'Gemini';
-  return 'Ollama (local)';
+function getProviderMeta(provider) {
+  if (provider === 'groq') {
+    return { cls: 'hint-provider-groq', label: 'Groq' };
+  }
+  if (provider === 'gemini') {
+    return { cls: 'hint-provider-gemini', label: 'Saved (Gemini)' };
+  }
+  // Keep old saved hints readable without surfacing removed provider names
+  return { cls: 'hint-provider-legacy', label: 'Saved (earlier model)' };
 }
 
 /**
- * Phase 6 Hint-only AI panel.
+ * Phase 6 Hint-only AI panel (powered by Groq on the server).
  * - Unlocks levels sequentially (1 -> 2 -> 3).
- * - Labels each hint with the provider that wrote it (Gemini or Ollama).
- * - Shows fallback notice when Gemini hits 429 or 503/timeout.
+ * - Shows remaining daily AI help quota (saved hints never count).
+ * - Clearly discloses that user code and failed test are sent to Groq.
  * - Offers "Not helpful" once per level without consuming another level.
+ * - Still displays any older saved hints from previous attempts.
  */
 export default function HintPanel({
   isLoggedIn,
@@ -46,10 +53,10 @@ export default function HintPanel({
   hints = [],
   hintsUsed = 0,
   lastFailedTest = null,
+  aiHelpQuota = null,
   requesting = false,
   requestingLevel = null,
   retryingLevel = null,
-  fallbackNotice = null,
   error = null,
   onRequestHint,
   onRetryHint,
@@ -70,6 +77,7 @@ export default function HintPanel({
   }
 
   const maxUnlocked = Math.min(3, hintsUsed + 1);
+  const quotaExhausted = Boolean(aiHelpQuota && aiHelpQuota.remaining <= 0);
 
   // Track which levels have already used their single "Not helpful" retry
   const retriedLevels = new Set(
@@ -82,7 +90,7 @@ export default function HintPanel({
   });
 
   async function handleClickLevel(level) {
-    if (requesting || level > maxUnlocked) return;
+    if (requesting || quotaExhausted || level > maxUnlocked) return;
     const ok = await onRequestHint(level, question.trim());
     if (ok) {
       setQuestion('');
@@ -90,7 +98,7 @@ export default function HintPanel({
   }
 
   async function handleClickNotHelpful(level) {
-    if (requesting || retriedLevels.has(level) || !onRetryHint) return;
+    if (requesting || quotaExhausted || retriedLevels.has(level) || !onRetryHint) return;
     const ok = await onRetryHint(level, question.trim());
     if (ok) {
       setQuestion('');
@@ -100,24 +108,38 @@ export default function HintPanel({
   return (
     <div className="runner-panel-body">
       <div className="hint-context-row">
-        <span className="badge hint-provider-badge hint-provider-ollama">
-          Ollama (local)
+        <span className="badge hint-provider-badge hint-provider-groq">
+          Groq
         </span>
+        {aiHelpQuota && (
+          <span
+            className={`badge ai-quota-badge ${
+              quotaExhausted ? 'ai-quota-empty' : ''
+            }`}
+            title="Daily AI help requests shared across hints and explanations (resets midnight UTC). Saved results do not count."
+          >
+            {aiHelpQuota.remaining} / {aiHelpQuota.limit} AI help left today
+          </span>
+        )}
         <span className="muted-inline">
           {lastFailedTest
-            ? `Using your code + last failed test (${lastFailedTest.label || lastFailedTest.status})`
-            : 'Using your current code (no reference solution is ever sent)'}
+            ? `Sends your code + last failed test (${lastFailedTest.label || lastFailedTest.status}) to Groq`
+            : 'Sends your current code to Groq (reference solutions are never sent)'}
         </span>
       </div>
 
-      <p className="ai-disclaimer">AI hints can be wrong.</p>
+      <p className="ai-disclaimer">
+        Code is sent to Groq to generate hints (reference solutions are never
+        sent). Saved results don&apos;t count toward your daily limit. AI hints
+        can be wrong.
+      </p>
 
       {/* Optional question input */}
       <input
         type="text"
         className="input"
         maxLength={500}
-        disabled={requesting}
+        disabled={requesting || quotaExhausted}
         placeholder="Optional: ask about your bug or approach (full code is never given)..."
         value={question}
         onChange={(e) => setQuestion(e.target.value)}
@@ -137,14 +159,16 @@ export default function HintPanel({
             <button
               key={item.level}
               type="button"
-              disabled={!isUnlocked || requesting}
+              disabled={!isUnlocked || requesting || quotaExhausted}
               className={`hint-level-btn ${isCompleted ? 'completed' : ''} ${
                 !isUnlocked ? 'locked' : ''
               }`}
               title={
-                !isUnlocked
-                  ? `Unlock Level ${item.level - 1} first`
-                  : item.desc
+                quotaExhausted
+                  ? 'Daily AI help limit reached — resets at midnight UTC'
+                  : !isUnlocked
+                    ? `Unlock Level ${item.level - 1} first`
+                    : item.desc
               }
               onClick={() => handleClickLevel(item.level)}
             >
@@ -168,16 +192,19 @@ export default function HintPanel({
           <span className="status-dot warn pulse-dot" />
           <span>
             {retryingLevel
-              ? `Generating a fresh Level ${retryingLevel} hint (does not use another level)...`
-              : `Generating Level ${requestingLevel} hint (filtering code before showing)...`}
+              ? `Generating a fresh Level ${retryingLevel} hint via Groq (does not use another level)...`
+              : `Generating Level ${requestingLevel} hint via Groq (filtering code before showing)...`}
           </span>
         </div>
       )}
 
-      {!requesting && fallbackNotice && (
+      {!requesting && quotaExhausted && !error && (
         <div className="status-banner warn" role="status">
           <span className="status-dot warn" />
-          <span>{fallbackNotice}</span>
+          <span>
+            You&apos;ve used all {aiHelpQuota.limit} AI help requests for today.
+            Your saved hints below remain available. Resets at midnight UTC.
+          </span>
         </div>
       )}
 
@@ -188,7 +215,7 @@ export default function HintPanel({
         </div>
       )}
 
-      {/* Saved hints on active attempt */}
+      {/* Saved hints on active attempt (including legacy saved hints) */}
       {hints.length === 0 && !requesting && !error && (
         <p className="muted-text">
           Start with <strong>Level 1 · Idea</strong> when you are stuck. Levels
@@ -199,7 +226,7 @@ export default function HintPanel({
       {hints.length > 0 && (
         <div className="hint-history-list">
           {hints.map((entry, idx) => {
-            const provider = entry.provider === 'gemini' ? 'gemini' : 'ollama';
+            const prov = getProviderMeta(entry.provider);
             const canMarkNotHelpful =
               !entry.isRetry &&
               !retriedLevels.has(entry.level) &&
@@ -211,10 +238,10 @@ export default function HintPanel({
                   <div className="hint-entry-badges">
                     <span className="badge badge-size">Level {entry.level}</span>
                     <span
-                      className={`badge hint-provider-badge hint-provider-${provider}`}
+                      className={`badge hint-provider-badge ${prov.cls}`}
                       title={entry.model ? `Model: ${entry.model}` : undefined}
                     >
-                      {formatProviderLabel(provider)}
+                      {prov.label}
                     </span>
                     {entry.isRetry && (
                       <span className="badge badge-neutral">Retry</span>
@@ -242,7 +269,7 @@ export default function HintPanel({
                     <button
                       type="button"
                       className="btn btn-secondary hint-not-helpful-btn"
-                      disabled={requesting}
+                      disabled={requesting || quotaExhausted}
                       onClick={() => handleClickNotHelpful(entry.level)}
                     >
                       {requesting && retryingLevel === entry.level

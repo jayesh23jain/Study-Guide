@@ -1,3 +1,6 @@
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import express from 'express';
 import cors from 'cors';
 import healthRoutes from './routes/healthRoutes.js';
@@ -9,14 +12,32 @@ import explanationRoutes from './routes/explanationRoutes.js';
 import roomRoutes from './routes/roomRoutes.js';
 import aiRoutes from './routes/aiRoutes.js';
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const CLIENT_DIST_DIR = path.resolve(__dirname, '../../client/dist');
+const CLIENT_INDEX_HTML = path.join(CLIENT_DIST_DIR, 'index.html');
+
+function parseAllowedOrigins() {
+  const raw = (process.env.CLIENT_ORIGIN || '').trim();
+  if (!raw) return true; // same-origin or local dev proxy
+  const list = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return list.length === 1 ? list[0] : list;
+}
+
 // Keeping Express app setup separate from app.listen() (in index.js)
 // makes routes easy to test without starting a real network port.
 const app = express();
 
-// Allow requests from our React dev server (or configured origin)
+// Trust the first reverse proxy (Render, etc.) so rate limits see real client IPs
+app.set('trust proxy', 1);
+
+// Allow requests from our React dev server or configured production origin(s)
 app.use(
   cors({
-    origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173',
+    origin: parseAllowedOrigins(),
   })
 );
 
@@ -33,12 +54,33 @@ app.use('/api/explanations', explanationRoutes);
 app.use('/api/rooms', roomRoutes);
 app.use('/api/ai', aiRoutes);
 
-// Catch-all 404 handler for unknown API routes
-app.use((req, res) => {
+// Always return JSON 404 for unknown /api/* routes (even when serving SPA static files)
+app.use('/api', (req, res) => {
   res.status(404).json({
     error: `Route not found: ${req.method} ${req.originalUrl}`,
   });
 });
+
+// In production (single-service deploy on Render), serve the built React app
+// from the same origin as REST + Socket.IO so WebSockets work with zero CORS friction.
+const shouldServeClient =
+  (process.env.NODE_ENV === 'production' ||
+    process.env.SERVE_CLIENT_DIST === 'true') &&
+  fs.existsSync(CLIENT_INDEX_HTML);
+
+if (shouldServeClient) {
+  app.use(express.static(CLIENT_DIST_DIR));
+  app.get('*', (_req, res) => {
+    res.sendFile(CLIENT_INDEX_HTML);
+  });
+} else {
+  // Catch-all 404 handler in standalone API/dev mode
+  app.use((req, res) => {
+    res.status(404).json({
+      error: `Route not found: ${req.method} ${req.originalUrl}`,
+    });
+  });
+}
 
 // Central Express error handler (must have 4 parameters so Express recognizes it)
 app.use((err, _req, res, _next) => {
@@ -51,6 +93,8 @@ app.use((err, _req, res, _next) => {
   res.status(err.status || 500).json({
     error: err.message || 'Internal server error',
     code: err.code || undefined,
+    retryAfterSeconds: err.retryAfterSeconds ?? undefined,
+    quota: err.quota || undefined,
   });
 });
 

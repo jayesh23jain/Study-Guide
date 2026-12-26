@@ -1,5 +1,10 @@
 import { PARAM_TYPES } from '../models/Problem.js';
 import { callGeminiJson, getGeminiConfig } from '../services/aiClient.js';
+import {
+  getGeminiQuotaStatus,
+  refundGeminiQuota,
+  reserveGeminiQuota,
+} from '../utils/geminiQuota.js';
 
 const ALLOWED_MIME_TYPES = new Set([
   'image/png',
@@ -139,6 +144,49 @@ function createProgressResponder(req, res) {
 }
 
 /**
+ * Reserves 1 unit from both the per-user (GEMINI_DAILY_LIMIT) and app-wide
+ * (GEMINI_TOTAL_DAILY_LIMIT) daily quotas before calling Gemini, and refunds
+ * both if the Gemini call fails.
+ */
+async function runWithGeminiQuota(req, responder, next, fn) {
+  const reservation = await reserveGeminiQuota(req.user._id);
+  if (!reservation.allowed) {
+    const err = new Error(
+      reservation.scope === 'app'
+        ? `Today's shared Gemini limit for this app (${reservation.quota.app.limit}/${reservation.quota.app.limit}) has been reached. Resets at midnight UTC.`
+        : `You've reached your daily Gemini import/test limit (${reservation.quota.user.limit}/${reservation.quota.user.limit} used today). Resets at midnight UTC.`
+    );
+    err.status = 429;
+    err.code =
+      reservation.scope === 'app'
+        ? 'GEMINI_APP_DAILY_LIMIT_REACHED'
+        : 'GEMINI_USER_DAILY_LIMIT_REACHED';
+    err.quota = reservation.quota;
+    return responder.sendError(err, next);
+  }
+
+  try {
+    return await fn(reservation.quota);
+  } catch (error) {
+    await refundGeminiQuota(req.user._id).catch(() => {});
+    throw error;
+  }
+}
+
+/**
+ * GET /api/ai/quota
+ * Returns the user's and app-wide remaining daily Gemini import/test allowance.
+ */
+export async function getGeminiQuota(req, res, next) {
+  try {
+    const quota = await getGeminiQuotaStatus(req.user._id);
+    res.json({ quota });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
  * POST /api/ai/extract-problem
  * Fast Auto-fill for the Add Problem page using GEMINI_FAST_MODEL + minimal thinking.
  * Does NOT save anything to MongoDB.
@@ -202,53 +250,56 @@ Rules:
       ? `Extract the coding problem from this text${cleanFile ? ' and attached file' : ''}:\n\n${text}`
       : 'Extract the coding problem from the attached image or PDF.';
 
-    const raw = await callGeminiJson({
-      systemPrompt,
-      userPrompt,
-      file: cleanFile,
-      temperature: 0.1,
-      modelOverride: fastModel,
-      thinkingMode: 'minimal',
-      stageName: 'extract-autofill',
-      onProgress: (msg) => responder.sendProgress(msg),
-    });
+    await runWithGeminiQuota(req, responder, next, async (quota) => {
+      const raw = await callGeminiJson({
+        systemPrompt,
+        userPrompt,
+        file: cleanFile,
+        temperature: 0.1,
+        modelOverride: fastModel,
+        thinkingMode: 'minimal',
+        stageName: 'extract-autofill',
+        onProgress: (msg) => responder.sendProgress(msg),
+      });
 
-    const params = sanitizeParams(raw.params);
-    const functionName = JS_IDENTIFIER_RE.test(
-      String(raw.functionName || '').trim()
-    )
-      ? String(raw.functionName).trim()
-      : 'solve';
-    const returnType = PARAM_TYPES.includes(String(raw.returnType || '').trim())
-      ? String(raw.returnType).trim()
-      : '';
-    const difficulty = ALLOWED_DIFFICULTIES.has(raw.difficulty)
-      ? raw.difficulty
-      : 'Medium';
-    const concepts = Array.isArray(raw.concepts)
-      ? raw.concepts
-          .map((c) => String(c).trim())
-          .filter(Boolean)
-          .slice(0, 8)
-      : [];
-    const constraints = sanitizeConstraints(raw.constraints);
-    const examples = sanitizeExamples(raw.examples, params);
+      const params = sanitizeParams(raw.params);
+      const functionName = JS_IDENTIFIER_RE.test(
+        String(raw.functionName || '').trim()
+      )
+        ? String(raw.functionName).trim()
+        : 'solve';
+      const returnType = PARAM_TYPES.includes(String(raw.returnType || '').trim())
+        ? String(raw.returnType).trim()
+        : '';
+      const difficulty = ALLOWED_DIFFICULTIES.has(raw.difficulty)
+        ? raw.difficulty
+        : 'Medium';
+      const concepts = Array.isArray(raw.concepts)
+        ? raw.concepts
+            .map((c) => String(c).trim())
+            .filter(Boolean)
+            .slice(0, 8)
+        : [];
+      const constraints = sanitizeConstraints(raw.constraints);
+      const examples = sanitizeExamples(raw.examples, params);
 
-    responder.sendResult({
-      durationMs: Date.now() - startedAt,
-      extracted: {
-        title: String(raw.title || 'Untitled Problem').trim(),
-        statement: String(raw.statement || text).trim(),
-        difficulty,
-        concepts,
-        functionName,
-        params,
-        returnType,
-        anyOrder: Boolean(raw.anyOrder),
-        constraints,
-        examples,
-        starterCode: buildStarterCode(functionName, params),
-      },
+      responder.sendResult({
+        durationMs: Date.now() - startedAt,
+        quota,
+        extracted: {
+          title: String(raw.title || 'Untitled Problem').trim(),
+          statement: String(raw.statement || text).trim(),
+          difficulty,
+          concepts,
+          functionName,
+          params,
+          returnType,
+          anyOrder: Boolean(raw.anyOrder),
+          constraints,
+          examples,
+          starterCode: buildStarterCode(functionName, params),
+        },
+      });
     });
   } catch (error) {
     responder.sendError(error, next);
@@ -291,40 +342,43 @@ Rules:
 
     const userPrompt = `Title: ${problem.title}\n\nStatement:\n${problem.statement}`;
 
-    const raw = await callGeminiJson({
-      systemPrompt,
-      userPrompt,
-      temperature: 0.1,
-      modelOverride: fastModel,
-      thinkingMode: 'minimal',
-      stageName: 'stage1-signature',
-      onProgress: (msg) => responder.sendProgress(msg),
-    });
+    await runWithGeminiQuota(req, responder, next, async (quota) => {
+      const raw = await callGeminiJson({
+        systemPrompt,
+        userPrompt,
+        temperature: 0.1,
+        modelOverride: fastModel,
+        thinkingMode: 'minimal',
+        stageName: 'stage1-signature',
+        onProgress: (msg) => responder.sendProgress(msg),
+      });
 
-    const params = sanitizeParams(raw.params);
-    const functionName = JS_IDENTIFIER_RE.test(
-      String(raw.functionName || '').trim()
-    )
-      ? String(raw.functionName).trim()
-      : 'solve';
-    const returnType = PARAM_TYPES.includes(String(raw.returnType || '').trim())
-      ? String(raw.returnType).trim()
-      : '';
-    const constraints = sanitizeConstraints(raw.constraints);
-    const examples = sanitizeExamples(raw.examples, params);
-    const durationMs = Date.now() - startedAt;
+      const params = sanitizeParams(raw.params);
+      const functionName = JS_IDENTIFIER_RE.test(
+        String(raw.functionName || '').trim()
+      )
+        ? String(raw.functionName).trim()
+        : 'solve';
+      const returnType = PARAM_TYPES.includes(String(raw.returnType || '').trim())
+        ? String(raw.returnType).trim()
+        : '';
+      const constraints = sanitizeConstraints(raw.constraints);
+      const examples = sanitizeExamples(raw.examples, params);
+      const durationMs = Date.now() - startedAt;
 
-    responder.sendResult({
-      durationMs,
-      stage1: {
-        functionName,
-        params,
-        returnType,
-        anyOrder: Boolean(raw.anyOrder),
-        constraints,
-        examples,
-        starterCode: buildStarterCode(functionName, params),
-      },
+      responder.sendResult({
+        durationMs,
+        quota,
+        stage1: {
+          functionName,
+          params,
+          returnType,
+          anyOrder: Boolean(raw.anyOrder),
+          constraints,
+          examples,
+          starterCode: buildStarterCode(functionName, params),
+        },
+      });
     });
   } catch (error) {
     responder.sendError(error, next);
@@ -388,34 +442,37 @@ Rules:
       2
     );
 
-    const raw = await callGeminiJson({
-      systemPrompt,
-      userPrompt,
-      temperature: 0.2,
-      thinkingMode: 'low',
-      stageName: 'stage2-tests',
-      onProgress: (msg) => responder.sendProgress(msg),
-    });
+    await runWithGeminiQuota(req, responder, next, async (quota) => {
+      const raw = await callGeminiJson({
+        systemPrompt,
+        userPrompt,
+        temperature: 0.2,
+        thinkingMode: 'low',
+        stageName: 'stage2-tests',
+        onProgress: (msg) => responder.sendProgress(msg),
+      });
 
-    if (
-      !raw.referenceSolution ||
-      !raw.bruteForceSolution ||
-      !raw.inputGenerator
-    ) {
-      const err = new Error(
-        'AI returned an incomplete Stage 2 test bundle. Please click Retry.'
-      );
-      err.status = 502;
-      return responder.sendError(err, next);
-    }
+      if (
+        !raw.referenceSolution ||
+        !raw.bruteForceSolution ||
+        !raw.inputGenerator
+      ) {
+        const err = new Error(
+          'AI returned an incomplete Stage 2 test bundle. Please click Retry.'
+        );
+        err.status = 502;
+        throw err;
+      }
 
-    responder.sendResult({
-      durationMs: Date.now() - startedAt,
-      stage2: {
-        referenceSolution: String(raw.referenceSolution),
-        bruteForceSolution: String(raw.bruteForceSolution),
-        inputGenerator: String(raw.inputGenerator),
-      },
+      responder.sendResult({
+        durationMs: Date.now() - startedAt,
+        quota,
+        stage2: {
+          referenceSolution: String(raw.referenceSolution),
+          bruteForceSolution: String(raw.bruteForceSolution),
+          inputGenerator: String(raw.inputGenerator),
+        },
+      });
     });
   } catch (error) {
     responder.sendError(error, next);
@@ -477,61 +534,64 @@ Rules:
       2
     );
 
-    const raw = await callGeminiJson({
-      systemPrompt,
-      userPrompt,
-      temperature: 0.2,
-      thinkingMode: 'low',
-      stageName: 'stage3-easier',
-      onProgress: (msg) => responder.sendProgress(msg),
-    });
+    await runWithGeminiQuota(req, responder, next, async (quota) => {
+      const raw = await callGeminiJson({
+        systemPrompt,
+        userPrompt,
+        temperature: 0.2,
+        thinkingMode: 'low',
+        stageName: 'stage3-easier',
+        onProgress: (msg) => responder.sendProgress(msg),
+      });
 
-    const epParams = sanitizeParams(raw.params);
-    const epFn = JS_IDENTIFIER_RE.test(String(raw.functionName || '').trim())
-      ? String(raw.functionName).trim()
-      : '';
+      const epParams = sanitizeParams(raw.params);
+      const epFn = JS_IDENTIFIER_RE.test(String(raw.functionName || '').trim())
+        ? String(raw.functionName).trim()
+        : '';
 
-    if (
-      !raw.title ||
-      !raw.statement ||
-      !epFn ||
-      epParams.length === 0 ||
-      !raw.referenceSolution ||
-      !raw.bruteForceSolution ||
-      !raw.inputGenerator
-    ) {
-      const err = new Error(
-        'AI returned an incomplete easier problem. Please click Retry.'
-      );
-      err.status = 502;
-      return responder.sendError(err, next);
-    }
+      if (
+        !raw.title ||
+        !raw.statement ||
+        !epFn ||
+        epParams.length === 0 ||
+        !raw.referenceSolution ||
+        !raw.bruteForceSolution ||
+        !raw.inputGenerator
+      ) {
+        const err = new Error(
+          'AI returned an incomplete easier problem. Please click Retry.'
+        );
+        err.status = 502;
+        throw err;
+      }
 
-    responder.sendResult({
-      durationMs: Date.now() - startedAt,
-      easierProblem: {
-        title: String(raw.title).trim(),
-        statement: String(raw.statement).trim(),
-        difficulty: 'Easy',
-        concepts: Array.isArray(raw.concepts)
-          ? raw.concepts
-              .map((c) => String(c).trim())
-              .filter(Boolean)
-              .slice(0, 6)
-          : [],
-        functionName: epFn,
-        params: epParams,
-        returnType: PARAM_TYPES.includes(String(raw.returnType || '').trim())
-          ? String(raw.returnType).trim()
-          : '',
-        anyOrder: Boolean(raw.anyOrder),
-        constraints: sanitizeConstraints(raw.constraints),
-        examples: sanitizeExamples(raw.examples, epParams),
-        starterCode: buildStarterCode(epFn, epParams),
-        referenceSolution: String(raw.referenceSolution),
-        bruteForceSolution: String(raw.bruteForceSolution),
-        inputGenerator: String(raw.inputGenerator),
-      },
+      responder.sendResult({
+        durationMs: Date.now() - startedAt,
+        quota,
+        easierProblem: {
+          title: String(raw.title).trim(),
+          statement: String(raw.statement).trim(),
+          difficulty: 'Easy',
+          concepts: Array.isArray(raw.concepts)
+            ? raw.concepts
+                .map((c) => String(c).trim())
+                .filter(Boolean)
+                .slice(0, 6)
+            : [],
+          functionName: epFn,
+          params: epParams,
+          returnType: PARAM_TYPES.includes(String(raw.returnType || '').trim())
+            ? String(raw.returnType).trim()
+            : '',
+          anyOrder: Boolean(raw.anyOrder),
+          constraints: sanitizeConstraints(raw.constraints),
+          examples: sanitizeExamples(raw.examples, epParams),
+          starterCode: buildStarterCode(epFn, epParams),
+          referenceSolution: String(raw.referenceSolution),
+          bruteForceSolution: String(raw.bruteForceSolution),
+          inputGenerator: String(raw.inputGenerator),
+        },
+      });
     });
   } catch (error) {
     responder.sendError(error, next);

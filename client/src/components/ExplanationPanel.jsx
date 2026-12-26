@@ -9,13 +9,21 @@ function formatTime(value) {
   }
 }
 
+function getProviderMeta(provider) {
+  if (provider === 'groq') {
+    return { cls: 'hint-provider-groq', label: 'Groq' };
+  }
+  return { cls: 'hint-provider-legacy', label: 'Saved (earlier model)' };
+}
+
 /**
- * Phase 8: Explanation after success.
+ * Phase 8: Explanation after success (powered by Groq on the server).
  * - Unlocked ONLY after all full tests pass (attempt.status === 'passed').
  * - Explains and dry-runs the user's saved `passedCode` (never unsubmitted editor code).
  * - If a later passing solution differs, offers "Regenerate explanation" instead of silently reusing.
  * - For older passed attempts without `passedCode`, asks the user to Submit again.
- * - Uses local Ollama ONLY (never Gemini).
+ * - Shows remaining daily AI help quota (reusing saved explanations never counts).
+ * - Still displays any older saved explanations cleanly.
  */
 export default function ExplanationPanel({
   isLoggedIn,
@@ -24,6 +32,7 @@ export default function ExplanationPanel({
   passedCode = '',
   explanation = null,
   explanationOutdated = false,
+  aiHelpQuota = null,
   loading = false,
   error = null,
   canDryRun = false,
@@ -60,6 +69,7 @@ export default function ExplanationPanel({
   }
 
   const hasPassedCode = Boolean(passedCode && passedCode.trim());
+  const quotaExhausted = Boolean(aiHelpQuota && aiHelpQuota.remaining <= 0);
 
   if (!hasPassedCode) {
     return (
@@ -72,27 +82,49 @@ export default function ExplanationPanel({
             then unlock the explanation and dry run.
           </span>
         </div>
-        <p className="ai-disclaimer">AI explanations can be wrong.</p>
+        <p className="ai-disclaimer">
+          Your passing code is sent to Groq when generating an explanation. AI
+          explanations can be wrong.
+        </p>
       </div>
     );
   }
 
+  const savedProv = explanation ? getProviderMeta(explanation.provider) : null;
+
   return (
     <div className="runner-panel-body">
       <div className="hint-context-row">
-        <span className="badge hint-provider-badge hint-provider-ollama">
-          Ollama (local)
+        <span className="badge hint-provider-badge hint-provider-groq">
+          Groq
         </span>
+        {aiHelpQuota && (
+          <span
+            className={`badge ai-quota-badge ${
+              quotaExhausted ? 'ai-quota-empty' : ''
+            }`}
+            title="Daily AI help requests shared across hints and explanations (resets midnight UTC). Saved explanations do not count."
+          >
+            {aiHelpQuota.remaining} / {aiHelpQuota.limit} AI help left today
+          </span>
+        )}
         <span className="muted-inline">
           Explains &amp; dry-runs your saved passing solution
         </span>
       </div>
 
-      <p className="ai-disclaimer">AI explanations can be wrong.</p>
+      <p className="ai-disclaimer">
+        Your saved passing code is sent to Groq to generate this explanation
+        (saved results don&apos;t count toward your daily limit). AI
+        explanations can be wrong.
+      </p>
 
       {/* Newer passing code differs from the saved explanation -> offer Regenerate */}
       {explanation && explanationOutdated && !loading && (
-        <div className="status-banner warn explanation-outdated-banner" role="status">
+        <div
+          className="status-banner warn explanation-outdated-banner"
+          role="status"
+        >
           <span className="status-dot warn" />
           <span style={{ flex: 1 }}>
             You passed with a newer solution since this explanation was written.
@@ -100,7 +132,12 @@ export default function ExplanationPanel({
           <button
             type="button"
             className="btn stage-retry-btn"
-            disabled={loading}
+            disabled={loading || quotaExhausted}
+            title={
+              quotaExhausted
+                ? 'Daily AI help limit reached — resets at midnight UTC'
+                : undefined
+            }
             onClick={() => onGenerate(true)}
           >
             Regenerate explanation
@@ -114,7 +151,12 @@ export default function ExplanationPanel({
           <button
             type="button"
             className="btn"
-            disabled={loading}
+            disabled={loading || quotaExhausted}
+            title={
+              quotaExhausted
+                ? 'Daily AI help limit reached — resets at midnight UTC'
+                : undefined
+            }
             onClick={() => onGenerate(false)}
           >
             {loading ? 'Generating explanation...' : 'Explain my passing code'}
@@ -142,7 +184,17 @@ export default function ExplanationPanel({
         <div className="status-banner">
           <span className="status-dot warn pulse-dot" />
           <span>
-            Generating explanation of your passing code with local Ollama...
+            Generating explanation of your passing code via Groq...
+          </span>
+        </div>
+      )}
+
+      {!loading && quotaExhausted && !explanation && !error && (
+        <div className="status-banner warn" role="status">
+          <span className="status-dot warn" />
+          <span>
+            You&apos;ve used all {aiHelpQuota.limit} AI help requests for today.
+            You can still dry run your passing code. Resets at midnight UTC.
           </span>
         </div>
       )}
@@ -159,8 +211,8 @@ export default function ExplanationPanel({
           <div className="hint-entry-header">
             <div className="hint-entry-badges">
               <span className="badge badge-diff-easy">Saved Explanation</span>
-              <span className="badge hint-provider-badge hint-provider-ollama">
-                Ollama (local)
+              <span className={`badge hint-provider-badge ${savedProv.cls}`}>
+                {savedProv.label}
               </span>
               {explanation.model && (
                 <span className="muted-inline hint-model-tag">

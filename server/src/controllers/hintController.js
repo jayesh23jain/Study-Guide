@@ -1,7 +1,12 @@
 import mongoose from 'mongoose';
 import Problem from '../models/Problem.js';
 import Attempt from '../models/Attempt.js';
-import { requestHintFromProvider } from '../services/hintProvider.js';
+import { callGroqChat } from '../services/groqClient.js';
+import {
+  getUserAiHelpQuota,
+  refundUserAiHelpQuota,
+  reserveUserAiHelpQuota,
+} from '../utils/aiHelpQuota.js';
 import {
   buildSafeFallbackHint,
   countFillInGaps,
@@ -126,10 +131,25 @@ export function buildUserPrompt({
     .join('\n\n');
 }
 
+async function defaultGroqHintProvider({ systemPrompt, userPrompt, temperature }) {
+  const res = await callGroqChat({
+    systemPrompt,
+    userPrompt,
+    temperature,
+    maxCompletionTokens: 360,
+  });
+  return {
+    content: res.content,
+    provider: 'groq',
+    model: res.model,
+    durationMs: res.durationMs,
+  };
+}
+
 /**
- * Generates a complete, code-filtered hint using the configured provider.
+ * Generates a complete, code-filtered hint using Groq (server-side only).
  * No retry loops:
- * - Levels 1 & 2: strictly 1 provider request.
+ * - Levels 1 & 2: strictly 1 Groq request.
  * - Level 3: 1 request, plus at most 1 corrective request if fewer than 2
  *   "[fill in ...]" gaps remain after filtering, then the generic template.
  */
@@ -140,7 +160,7 @@ export async function generateHint({
   cleanQuestion = '',
   lastFailedTest = null,
   previousHintText = '',
-  callProvider = requestHintFromProvider,
+  callProvider = defaultGroqHintProvider,
 }) {
   const systemPrompt = buildSystemPrompt(level);
   const userPrompt = buildUserPrompt({
@@ -166,9 +186,8 @@ export async function generateHint({
   if (level !== 3) {
     return {
       text: firstFiltered.text,
-      provider: first.provider,
+      provider: first.provider || 'groq',
       model: first.model,
-      fallbackNotice: first.fallbackNotice || null,
       wasFiltered: firstFiltered.filtered,
       durationMs: first.durationMs,
       gapCount: firstFiltered.gapCount,
@@ -185,9 +204,8 @@ export async function generateHint({
   if (firstUsable) {
     return {
       text: firstFiltered.text,
-      provider: first.provider,
+      provider: first.provider || 'groq',
       model: first.model,
-      fallbackNotice: first.fallbackNotice || null,
       wasFiltered: firstFiltered.filtered,
       durationMs: first.durationMs,
       gapCount: firstFiltered.gapCount,
@@ -212,8 +230,6 @@ export async function generateHint({
   });
 
   const combinedDurationMs = (first.durationMs || 0) + (second.durationMs || 0);
-  const combinedFallbackNotice =
-    second.fallbackNotice || first.fallbackNotice || null;
 
   const secondUsable =
     secondFiltered.text.length >= 25 &&
@@ -223,9 +239,8 @@ export async function generateHint({
   if (secondUsable) {
     return {
       text: secondFiltered.text,
-      provider: second.provider,
+      provider: second.provider || 'groq',
       model: second.model,
-      fallbackNotice: combinedFallbackNotice,
       wasFiltered: firstFiltered.filtered || secondFiltered.filtered,
       durationMs: combinedDurationMs,
       gapCount: secondFiltered.gapCount,
@@ -237,9 +252,8 @@ export async function generateHint({
   const templateText = buildSafeFallbackHint(3, { title: problem.title });
   return {
     text: templateText,
-    provider: second.provider,
+    provider: second.provider || 'groq',
     model: second.model,
-    fallbackNotice: combinedFallbackNotice,
     wasFiltered: true,
     durationMs: combinedDurationMs,
     gapCount: countFillInGaps(templateText),
@@ -248,14 +262,27 @@ export async function generateHint({
 }
 
 /**
+ * GET /api/hints/quota
+ * Returns the logged-in user's remaining daily AI help requests (hints + explanations).
+ */
+export async function getHintQuota(req, res, next) {
+  try {
+    const quota = await getUserAiHelpQuota(req.user._id);
+    res.json({ quota });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
  * POST /api/hints
- * Generates a hint at level 1, 2, or 3 using HINT_PROVIDER (gemini with Ollama fallback, or ollama).
+ * Generates a hint at level 1, 2, or 3 using Groq (never falls back to Gemini).
  * Supports `retry: true` ("Not helpful") once per level without consuming another level.
  * Hard rules enforced:
  * - NEVER loads or sends referenceSolution, bruteForceSolution, inputGenerator, or concepts.
  * - Unlocks levels sequentially (1 -> 2 -> 3).
  * - Filters the complete reply (fenced + unfenced code) before returning any of it.
- * - Saves & counts the hint ONLY after successful generation; never burns a level on error.
+ * - Enforces per-user AI_HELP_DAILY_LIMIT; failed/429 requests refund quota and never burn a level.
  */
 export async function requestHint(req, res, next) {
   try {
@@ -336,22 +363,41 @@ export async function requestHint(req, res, next) {
     const cleanCode = String(userCode || '').slice(0, MAX_USER_CODE_CHARS);
     const cleanQuestion = String(userQuestion || '').trim().slice(0, MAX_QUESTION_CHARS);
 
+    // Enforce per-user daily AI help limit BEFORE calling Groq
+    const reservation = await reserveUserAiHelpQuota(req.user._id);
+    if (!reservation.allowed) {
+      return res.status(429).json({
+        error: `Daily AI help limit reached (${reservation.quota.limit}/${reservation.quota.limit} used today). Saved hints and explanations remain available. Limit resets at midnight UTC.`,
+        code: 'AI_HELP_DAILY_LIMIT_REACHED',
+        quota: reservation.quota,
+      });
+    }
+
+    let generated;
+    try {
+      generated = await generateHint({
+        problem,
+        level,
+        cleanCode,
+        cleanQuestion,
+        lastFailedTest,
+        previousHintText,
+      });
+    } catch (err) {
+      // Never burn daily quota or a hint level when Groq fails (429, wrong key, unavailable model, etc.)
+      await refundUserAiHelpQuota(req.user._id).catch(() => {});
+      err.quota = await getUserAiHelpQuota(req.user._id).catch(() => reservation.quota);
+      throw err;
+    }
+
     const {
       text: filteredText,
       provider,
       model,
-      fallbackNotice,
       wasFiltered,
       durationMs,
       requestCount,
-    } = await generateHint({
-      problem,
-      level,
-      cleanCode,
-      cleanQuestion,
-      lastFailedTest,
-      previousHintText,
-    });
+    } = generated;
 
     const hintEntry = {
       level,
@@ -396,10 +442,10 @@ export async function requestHint(req, res, next) {
       attemptId: attempt._id,
       provider,
       model,
-      fallbackNotice,
       wasFiltered,
       durationMs,
       requestCount,
+      quota: reservation.quota,
     });
   } catch (error) {
     next(error);

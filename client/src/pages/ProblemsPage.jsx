@@ -15,6 +15,7 @@ export default function ProblemsPage() {
   const [filter, setFilter] = useState('all');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [reloadTick, setReloadTick] = useState(0);
   const [deletingSlug, setDeletingSlug] = useState(null);
 
   useEffect(() => {
@@ -49,7 +50,7 @@ export default function ProblemsPage() {
     return () => {
       cancelled = true;
     };
-  }, [filter, user, authLoading]);
+  }, [filter, user, authLoading, reloadTick]);
 
   async function handleDelete(event, problem) {
     event.preventDefault();
@@ -120,9 +121,16 @@ export default function ProblemsPage() {
 
       {!loading && error && (
         <div className="panel">
-          <div className="status-banner error">
+          <div className="status-banner error" role="alert">
             <span className="status-dot err" />
-            <span>{error}</span>
+            <span style={{ flex: 1 }}>{error}</span>
+            <button
+              type="button"
+              className="btn-secondary stage-retry-btn"
+              onClick={() => setReloadTick((n) => n + 1)}
+            >
+              Retry
+            </button>
           </div>
         </div>
       )}

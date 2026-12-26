@@ -352,9 +352,16 @@ export function clearActiveRoomsForTests() {
  * Attaches Socket.IO to the HTTP server with JWT authentication and Yjs sync.
  */
 export function attachStudySocket(httpServer) {
+  const rawOrigin = (process.env.CLIENT_ORIGIN || '').trim();
+  const corsOrigin = !rawOrigin
+    ? true
+    : rawOrigin.includes(',')
+      ? rawOrigin.split(',').map((s) => s.trim()).filter(Boolean)
+      : rawOrigin;
+
   const io = new Server(httpServer, {
     cors: {
-      origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173',
+      origin: corsOrigin,
       credentials: true,
     },
   });

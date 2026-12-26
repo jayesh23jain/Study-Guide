@@ -10,11 +10,12 @@ import LoginPage from './pages/LoginPage.jsx';
 import SignupPage from './pages/SignupPage.jsx';
 import StudyLobbyPage from './pages/StudyLobbyPage.jsx';
 import StudyRoomPage from './pages/StudyRoomPage.jsx';
+import NotFoundPage from './pages/NotFoundPage.jsx';
 
 export default function App() {
   return (
     <Routes>
-      {/* AppLayout wraps all pages so the navbar, status bar, and session modal stay mounted */}
+      {/* AppLayout wraps all pages so the sidebar, status indicator, and session modal stay mounted */}
       <Route element={<AppLayout />}>
         <Route path="/" element={<HomePage />} />
         <Route path="/login" element={<LoginPage />} />
@@ -26,6 +27,7 @@ export default function App() {
         <Route path="/history" element={<HistoryPage />} />
         <Route path="/study" element={<StudyLobbyPage />} />
         <Route path="/study/:roomCode" element={<StudyRoomPage />} />
+        <Route path="*" element={<NotFoundPage />} />
       </Route>
     </Routes>
   );

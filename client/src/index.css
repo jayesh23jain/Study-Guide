@@ -2512,16 +2512,36 @@ body,
   font-weight: 600;
 }
 
+.hint-provider-groq {
+  color: #ffb86c;
+  background-color: rgba(255, 184, 108, 0.14);
+  border-color: rgba(255, 184, 108, 0.4);
+}
+
 .hint-provider-gemini {
   color: #7cc4fa;
   background-color: rgba(124, 196, 250, 0.12);
   border-color: rgba(124, 196, 250, 0.35);
 }
 
-.hint-provider-ollama {
+.hint-provider-legacy {
+  color: var(--text-muted);
+  background-color: rgba(255, 255, 255, 0.05);
+  border-color: var(--border-subtle);
+}
+
+.ai-quota-badge {
+  font-size: 0.72rem;
+  font-weight: 600;
   color: #8ce99a;
   background-color: rgba(140, 233, 154, 0.12);
   border-color: rgba(140, 233, 154, 0.35);
+}
+
+.ai-quota-empty {
+  color: var(--status-err);
+  background-color: rgba(244, 135, 113, 0.14);
+  border-color: rgba(244, 135, 113, 0.4);
 }
 
 .hint-model-tag {
@@ -3114,12 +3134,23 @@ body,
 }
 
 .shared-notepad-textarea {
+  width: 100%;
   min-height: 96px;
   max-height: 180px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-input, #1e1e1e);
+  color: var(--text-bright);
   resize: vertical;
   font-family: var(--font-ui);
   font-size: 0.85rem;
   line-height: 1.5;
+}
+
+.shared-notepad-textarea:focus {
+  outline: none;
+  border-color: var(--accent-coral);
 }
 
 .history-shared-notepad-box {
@@ -3303,4 +3334,34 @@ body,
   .page-container {
     padding: 20px 14px;
   }
+}
+
+/* ================================
+   Phase 10: Home Action Cards
+   ================================ */
+.home-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 14px;
+  margin-top: 16px;
+}
+
+.home-action-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 0.15s ease, transform 0.12s ease;
+}
+
+.home-action-card:hover {
+  border-color: var(--accent-coral);
+  transform: translateY(-1px);
+}
+
+.home-card-title {
+  margin: 0;
+  font-size: 1.05rem;
+  color: var(--text-bright);
 }
