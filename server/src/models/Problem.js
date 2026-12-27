@@ -220,6 +220,9 @@ problemSchema.pre('validate', function validateProblemRules() {
   }
 });
 
+problemSchema.index({ isEasierProblem: 1, source: 1, owner: 1, createdAt: -1 });
+problemSchema.index({ easierProblem: 1 });
+
 const Problem = mongoose.model('Problem', problemSchema);
 
 export default Problem;

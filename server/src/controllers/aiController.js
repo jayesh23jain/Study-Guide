@@ -133,7 +133,13 @@ function createProgressResponder(req, res) {
 
       if (wantsStream && streamStarted) {
         res.write(
-          `${JSON.stringify({ type: 'error', error: message, status, code })}\n`
+          `${JSON.stringify({
+            type: 'error',
+            error: message,
+            status,
+            code,
+            quota: error?.quota || undefined,
+          })}\n`
         );
         res.end();
         return;

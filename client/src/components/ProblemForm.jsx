@@ -51,6 +51,7 @@ export default function ProblemForm({
   error = null,
   cancelTo = '/problems',
   onSubmit,
+  onQuotaUpdate = null,
 }) {
   const isCreate = mode === 'create';
 
@@ -137,6 +138,10 @@ export default function ProblemForm({
         { onProgress: (msg) => setExtractProgress(msg) }
       );
 
+      if (data?.quota) {
+        onQuotaUpdate?.(data.quota);
+      }
+
       const ex = data.extracted;
       setTitle(ex.title || '');
       setStatement(ex.statement || '');
@@ -154,6 +159,9 @@ export default function ProblemForm({
       setShowAdvanced(true);
       setAutoFilled(true);
     } catch (err) {
+      if (err?.quota) {
+        onQuotaUpdate?.(err.quota);
+      }
       setExtractError(err.message || 'Auto-fill failed. Please try again.');
     } finally {
       setExtracting(false);

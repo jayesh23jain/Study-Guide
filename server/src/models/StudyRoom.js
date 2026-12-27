@@ -60,6 +60,9 @@ const studyRoomSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+studyRoomSchema.index({ host: 1, updatedAt: -1 });
+studyRoomSchema.index({ guest: 1, updatedAt: -1 });
+
 const StudyRoom = mongoose.model('StudyRoom', studyRoomSchema);
 
 export default StudyRoom;

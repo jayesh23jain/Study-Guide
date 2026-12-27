@@ -19,7 +19,12 @@ export async function postAiWithProgress(url, body, { onProgress } = {}) {
   if (!contentType.includes('application/x-ndjson') || !response.body) {
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
-      throw new Error(data.error || `AI request failed (HTTP ${response.status}).`);
+      const err = new Error(
+        data.error || `AI request failed (HTTP ${response.status}).`
+      );
+      if (data.quota) err.quota = data.quota;
+      if (data.code) err.code = data.code;
+      throw err;
     }
     return data;
   }
@@ -38,7 +43,12 @@ export async function postAiWithProgress(url, body, { onProgress } = {}) {
     } else if (event.type === 'result') {
       finalResult = event;
     } else if (event.type === 'error') {
-      throw new Error(event.error || 'AI request failed. Please click Retry.');
+      const err = new Error(
+        event.error || 'AI request failed. Please click Retry.'
+      );
+      if (event.quota) err.quota = event.quota;
+      if (event.code) err.code = event.code;
+      throw err;
     }
   };
 

@@ -254,12 +254,28 @@ export async function getActiveAttempt(req, res, next) {
   }
 }
 
+const HISTORY_DEFAULT_LIMIT = 20;
+const HISTORY_MAX_LIMIT = 50;
+// Exclude heavy fields from History list responses (full document still loads on reopen)
+const HISTORY_LIST_PROJECTION = '-code -passedCode -hints -explanation';
+
+function toLightweightHistoryItem(item) {
+  const { dryRunInput, ...rest } = item;
+  return {
+    ...rest,
+    hasDryRunInput: Boolean(dryRunInput),
+  };
+}
+
 /**
  * GET /api/attempts
- * Lists ONLY the logged-in user's private attempts with optional filters:
+ * Lists ONLY the logged-in user's private attempts with lightweight projection
+ * and pagination ("Load more"), plus optional filters:
  * ?status=passed|failed|in_progress
  * ?difficulty=Easy|Medium|Hard
- * ?search=keyword (matches problem title, concepts, or notes)
+ * ?hasNotes=true
+ * ?search=keyword (matches problem title, concepts, notes, sharedNotepad, partner)
+ * ?page=1&limit=20
  */
 export async function listAttempts(req, res, next) {
   try {
@@ -270,16 +286,60 @@ export async function listAttempts(req, res, next) {
     }
 
     const difficultyFilter = String(req.query.difficulty || '').trim();
+    const validDifficulty = ['Easy', 'Medium', 'Hard'].includes(difficultyFilter)
+      ? difficultyFilter
+      : '';
     const searchFilter = String(req.query.search || '').trim().toLowerCase();
     const hasNotesOnly =
       req.query.hasNotes === 'true' || req.query.hasNotes === '1';
 
-    const attempts = await Attempt.find(query)
+    const rawPage = Number.parseInt(req.query.page, 10);
+    const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
+    const rawLimit = Number.parseInt(req.query.limit, 10);
+    const limit =
+      Number.isFinite(rawLimit) && rawLimit > 0
+        ? Math.min(rawLimit, HISTORY_MAX_LIMIT)
+        : HISTORY_DEFAULT_LIMIT;
+    const skip = (page - 1) * limit;
+
+    const needsInMemoryFilter = Boolean(
+      validDifficulty || searchFilter || hasNotesOnly
+    );
+
+    if (!needsInMemoryFilter) {
+      const [total, rawRows] = await Promise.all([
+        Attempt.countDocuments(query),
+        Attempt.find(query)
+          .select(HISTORY_LIST_PROJECTION)
+          .populate('problem', 'slug title difficulty source concepts')
+          .sort({ date: -1, updatedAt: -1 })
+          .skip(skip)
+          .limit(limit)
+          .lean(),
+      ]);
+
+      const attempts = rawRows
+        .filter((item) => Boolean(item.problem))
+        .map(toLightweightHistoryItem);
+
+      return res.json({
+        attempts,
+        total,
+        page,
+        limit,
+        hasMore: skip + rawRows.length < total,
+      });
+    }
+
+    // When searching or filtering by difficulty/notes, scan all lightweight rows
+    // first so older attempts beyond page 1 are always found, then paginate.
+    const allLightweight = await Attempt.find(query)
+      .select(HISTORY_LIST_PROJECTION)
       .populate('problem', 'slug title difficulty source concepts')
       .sort({ date: -1, updatedAt: -1 })
       .lean();
 
-    const filtered = attempts.filter((item) => {
+    const filtered = allLightweight.filter((item) => {
       if (!item.problem) return false;
       if (
         hasNotesOnly &&
@@ -288,11 +348,7 @@ export async function listAttempts(req, res, next) {
       ) {
         return false;
       }
-      if (
-        difficultyFilter &&
-        ['Easy', 'Medium', 'Hard'].includes(difficultyFilter) &&
-        item.problem.difficulty !== difficultyFilter
-      ) {
+      if (validDifficulty && item.problem.difficulty !== validDifficulty) {
         return false;
       }
       if (searchFilter) {
@@ -310,7 +366,18 @@ export async function listAttempts(req, res, next) {
       return true;
     });
 
-    res.json({ attempts: filtered });
+    const total = filtered.length;
+    const pageItems = filtered
+      .slice(skip, skip + limit)
+      .map(toLightweightHistoryItem);
+
+    res.json({
+      attempts: pageItems,
+      total,
+      page,
+      limit,
+      hasMore: skip + pageItems.length < total,
+    });
   } catch (error) {
     next(error);
   }

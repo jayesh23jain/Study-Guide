@@ -179,6 +179,7 @@ export default function ProblemDetailPage() {
   const autoTriggeredKeyRef = useRef('');
   const lastStarterRef = useRef('');
   const activeRunIdRef = useRef(0);
+  const loadSeqRef = useRef(0);
 
   const applyProblemUpdate = useCallback((updated) => {
     setProblem(updated);
@@ -722,6 +723,8 @@ export default function ProblemDetailPage() {
     // 3. Otherwise (new problem, logged out, OR a DIFFERENT user logged in inside the modal),
     //    never show or sync the previous account's notes — reload cleanly for the current user!
     let cancelled = false;
+    const loadSeq = ++loadSeqRef.current;
+    const isStaleLoad = () => cancelled || loadSeq !== loadSeqRef.current;
     activeRunIdRef.current += 1;
 
     async function loadProblem() {
@@ -765,18 +768,56 @@ export default function ProblemDetailPage() {
       attemptScopeRef.current = attemptIdFromQuery || 'active';
 
       try {
-        const response = await authFetch(
+        // Launch problem, saved attempt, and AI quota requests in parallel so
+        // they don't waterfall. We still await all of them before applying state
+        // so starter code can NEVER overwrite the user's saved attempt code, and
+        // any late reply from a previously opened problem is ignored via loadSeq.
+        const problemPromise = authFetch(
           `/api/problems/${encodeURIComponent(slug)}`
-        );
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) {
+        ).then(async (res) => ({
+          ok: res.ok,
+          status: res.status,
+          data: await res.json().catch(() => ({})),
+        }));
+
+        const attemptPromise = user
+          ? authFetch(
+              attemptIdFromQuery
+                ? `/api/attempts/${encodeURIComponent(attemptIdFromQuery)}`
+                : `/api/attempts/active/${encodeURIComponent(slug)}`
+            )
+              .then(async (res) =>
+                res.ok ? await res.json().catch(() => null) : null
+              )
+              .catch(() => null)
+          : Promise.resolve(null);
+
+        const quotaPromise = user
+          ? authFetch('/api/hints/quota')
+              .then(async (res) =>
+                res.ok ? await res.json().catch(() => null) : null
+              )
+              .catch(() => null)
+          : Promise.resolve(null);
+
+        const [problemRes, attData, qData] = await Promise.all([
+          problemPromise,
+          attemptPromise,
+          quotaPromise,
+        ]);
+
+        if (isStaleLoad()) return;
+
+        if (!problemRes.ok) {
           throw new Error(
-            data.error || `Problem not found (HTTP ${response.status})`
+            problemRes.data?.error ||
+              `Problem not found (HTTP ${problemRes.status})`
           );
         }
-        if (cancelled) return;
 
-        const loaded = data.problem;
+        // Apply problem first, then overlay saved attempt so starterCode never
+        // overwrites saved user code.
+        const loaded = problemRes.data.problem;
         problemSlugRef.current = loaded.slug;
         setProblem(loaded);
         lastStarterRef.current = loaded.starterCode || '';
@@ -786,69 +827,53 @@ export default function ProblemDetailPage() {
         let serverNotes = '';
         let serverNotesUpdatedAt = null;
 
-        // Restore reopened attempt (?attempt=<id>) OR current active attempt when logged in,
-        // and fetch the user's remaining daily AI help quota (does not consume quota).
-        if (user) {
-          authFetch('/api/hints/quota')
-            .then((r) => (r.ok ? r.json() : null))
-            .then((qData) => {
-              if (!cancelled && qData?.quota) {
-                setAiHelpQuota(qData.quota);
-              }
-            })
-            .catch(() => {});
+        if (user && qData?.quota) {
+          setAiHelpQuota(qData.quota);
+        }
 
-          const attemptUrl = attemptIdFromQuery
-            ? `/api/attempts/${encodeURIComponent(attemptIdFromQuery)}`
-            : `/api/attempts/active/${encodeURIComponent(loaded.slug)}`;
-          try {
-            const attRes = await authFetch(attemptUrl);
-            if (attRes.ok) {
-              const attData = await attRes.json();
-              const found = attData.attempt;
-              if (found && !cancelled) {
-                activeAttemptIdRef.current = found._id;
-                setActiveAttempt(found);
-                setRestoredFromHistory(Boolean(attemptIdFromQuery));
-                setHints(Array.isArray(found.hints) ? found.hints : []);
-                setHintsUsed(Number(found.hintsUsed) || 0);
-                setEasierOfferUnlocked(
-                  Boolean(!loaded.isEasierProblem && found.easierOfferUnlocked)
-                );
-                setExplanation(
-                  found.explanation && found.explanation.idea
-                    ? found.explanation
-                    : null
-                );
-                serverNotes = typeof found.notes === 'string' ? found.notes : '';
-                serverNotesUpdatedAt =
-                  found.notesUpdatedAt || found.updatedAt || found.date || null;
+        const found = user ? attData?.attempt : null;
+        const attemptMatchesProblem =
+          found &&
+          (!found.problem?.slug || found.problem.slug === loaded.slug);
 
-                if (typeof found.code === 'string' && found.code.trim()) {
-                  initialCode = found.code;
-                }
-                if (found.dryRunInput && typeof found.dryRunInput === 'object') {
-                  if (
-                    found.dryRunInput.rawInputs &&
-                    typeof found.dryRunInput.rawInputs === 'object'
-                  ) {
-                    initialInputs = {
-                      ...initialInputs,
-                      ...found.dryRunInput.rawInputs,
-                    };
-                  }
-                  if (typeof found.dryRunInput.freeformArgsText === 'string') {
-                    initialFreeform = found.dryRunInput.freeformArgsText;
-                  }
-                }
-              }
+        if (attemptMatchesProblem) {
+          activeAttemptIdRef.current = found._id;
+          setActiveAttempt(found);
+          setRestoredFromHistory(Boolean(attemptIdFromQuery));
+          setHints(Array.isArray(found.hints) ? found.hints : []);
+          setHintsUsed(Number(found.hintsUsed) || 0);
+          setEasierOfferUnlocked(
+            Boolean(!loaded.isEasierProblem && found.easierOfferUnlocked)
+          );
+          setExplanation(
+            found.explanation && found.explanation.idea
+              ? found.explanation
+              : null
+          );
+          serverNotes = typeof found.notes === 'string' ? found.notes : '';
+          serverNotesUpdatedAt =
+            found.notesUpdatedAt || found.updatedAt || found.date || null;
+
+          if (typeof found.code === 'string' && found.code.trim()) {
+            initialCode = found.code;
+          }
+          if (found.dryRunInput && typeof found.dryRunInput === 'object') {
+            if (
+              found.dryRunInput.rawInputs &&
+              typeof found.dryRunInput.rawInputs === 'object'
+            ) {
+              initialInputs = {
+                ...initialInputs,
+                ...found.dryRunInput.rawInputs,
+              };
             }
-          } catch {
-            // Keep default starterCode/inputs if attempt lookup fails
+            if (typeof found.dryRunInput.freeformArgsText === 'string') {
+              initialFreeform = found.dryRunInput.freeformArgsText;
+            }
           }
         }
 
-        if (cancelled) return;
+        if (isStaleLoad()) return;
         loadedKeyRef.current = currentKey;
         setCode(initialCode);
         setRawInputs(initialInputs);
@@ -925,11 +950,11 @@ export default function ProblemDetailPage() {
           runStagedPipeline(loaded, { fromStage: 1 });
         }
       } catch (err) {
-        if (!cancelled) {
+        if (!isStaleLoad()) {
           setError(err.message || 'Could not load problem');
         }
       } finally {
-        if (!cancelled) {
+        if (!isStaleLoad()) {
           setLoading(false);
         }
       }
@@ -938,6 +963,7 @@ export default function ProblemDetailPage() {
     loadProblem();
     return () => {
       cancelled = true;
+      loadSeqRef.current += 1;
       activeRunIdRef.current += 1;
     };
   }, [slug, attemptIdFromQuery, user?._id, authLoading, sessionExpired, runStagedPipeline]);

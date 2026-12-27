@@ -151,6 +151,8 @@ const attemptSchema = new mongoose.Schema(
 
 attemptSchema.index({ user: 1, problem: 1, isActive: 1 });
 attemptSchema.index({ user: 1, date: -1 });
+attemptSchema.index({ user: 1, studyRoomCode: 1 });
+attemptSchema.index({ user: 1, status: 1, date: -1 });
 
 const Attempt = mongoose.model('Attempt', attemptSchema);
 

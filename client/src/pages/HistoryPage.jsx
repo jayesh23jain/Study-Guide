@@ -51,22 +51,51 @@ function renderHighlightedText(text, query) {
   );
 }
 
+const HISTORY_PAGE_SIZE = 20;
+
 export default function HistoryPage() {
   const { user, loading: authLoading } = useAuth();
 
   const [attempts, setAttempts] = useState([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [statusFilter, setStatusFilter] = useState('all');
   const [difficultyFilter, setDifficultyFilter] = useState('All');
   const [hasNotesOnly, setHasNotesOnly] = useState(false);
   const [searchText, setSearchText] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [reloadTick, setReloadTick] = useState(0);
   const [deletingId, setDeletingId] = useState(null);
 
+  // Debounce search text so typing does not fire a request on every keystroke
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchText);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchText]);
+
+  function buildHistoryQuery(targetPage) {
+    const params = new URLSearchParams();
+    if (statusFilter !== 'all') params.set('status', statusFilter);
+    if (difficultyFilter !== 'All') params.set('difficulty', difficultyFilter);
+    if (hasNotesOnly) params.set('hasNotes', 'true');
+    if (debouncedSearch.trim()) params.set('search', debouncedSearch.trim());
+    params.set('page', String(targetPage));
+    params.set('limit', String(HISTORY_PAGE_SIZE));
+    return params.toString();
+  }
+
   useEffect(() => {
     if (!user) {
       setAttempts([]);
+      setTotalCount(0);
+      setPage(1);
+      setHasMore(false);
       return;
     }
 
@@ -76,20 +105,18 @@ export default function HistoryPage() {
       setLoading(true);
       setError(null);
       try {
-        const params = new URLSearchParams();
-        if (statusFilter !== 'all') params.set('status', statusFilter);
-        if (difficultyFilter !== 'All') params.set('difficulty', difficultyFilter);
-        if (hasNotesOnly) params.set('hasNotes', 'true');
-        if (searchText.trim()) params.set('search', searchText.trim());
-
-        const qs = params.toString();
-        const res = await authFetch(`/api/attempts${qs ? `?${qs}` : ''}`);
+        const qs = buildHistoryQuery(1);
+        const res = await authFetch(`/api/attempts?${qs}`);
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           throw new Error(data.error || `Failed to load history (HTTP ${res.status})`);
         }
         if (!cancelled) {
-          setAttempts(data.attempts || []);
+          const rows = data.attempts || [];
+          setAttempts(rows);
+          setTotalCount(typeof data.total === 'number' ? data.total : rows.length);
+          setPage(1);
+          setHasMore(Boolean(data.hasMore));
         }
       } catch (err) {
         if (!cancelled) {
@@ -104,7 +131,36 @@ export default function HistoryPage() {
     return () => {
       cancelled = true;
     };
-  }, [user, statusFilter, difficultyFilter, hasNotesOnly, searchText, reloadTick]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, statusFilter, difficultyFilter, hasNotesOnly, debouncedSearch, reloadTick]);
+
+  async function handleLoadMore() {
+    if (!user || loadingMore || !hasMore) return;
+    const nextPage = page + 1;
+    setLoadingMore(true);
+    setError(null);
+    try {
+      const qs = buildHistoryQuery(nextPage);
+      const res = await authFetch(`/api/attempts?${qs}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to load more attempts (HTTP ${res.status})`);
+      }
+      const nextRows = data.attempts || [];
+      setAttempts((prev) => {
+        const seen = new Set(prev.map((a) => a._id));
+        const uniqueNext = nextRows.filter((a) => !seen.has(a._id));
+        return [...prev, ...uniqueNext];
+      });
+      if (typeof data.total === 'number') setTotalCount(data.total);
+      setPage(nextPage);
+      setHasMore(Boolean(data.hasMore));
+    } catch (err) {
+      setError(err.message || 'Could not load more attempts.');
+    } finally {
+      setLoadingMore(false);
+    }
+  }
 
   async function handleDelete(attemptId) {
     const confirmed = window.confirm('Delete this saved attempt from History?');
@@ -120,6 +176,7 @@ export default function HistoryPage() {
         throw new Error(data.error || `Delete failed (HTTP ${res.status})`);
       }
       setAttempts((prev) => prev.filter((a) => a._id !== attemptId));
+      setTotalCount((prev) => Math.max(0, prev - 1));
     } catch (err) {
       setError(err.message || 'Could not delete attempt.');
     } finally {
@@ -317,7 +374,9 @@ export default function HistoryPage() {
                       </span>
                     )}
                     {!isStudySession && <span>Hints: {attempt.hintsUsed || 0}</span>}
-                    {attempt.dryRunInput && <span>Dry run input saved</span>}
+                    {(attempt.hasDryRunInput ?? Boolean(attempt.dryRunInput)) && (
+                      <span>Dry run input saved</span>
+                    )}
                     {attempt.explanationViewed && <span>Explanation viewed</span>}
                   </div>
 
@@ -361,6 +420,30 @@ export default function HistoryPage() {
               </div>
             );
           })}
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              marginTop: 8,
+            }}
+          >
+            <span className="muted-inline">
+              Showing {attempts.length} of {Math.max(totalCount, attempts.length)}{' '}
+              attempt{Math.max(totalCount, attempts.length) === 1 ? '' : 's'}
+            </span>
+            {hasMore && (
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={loadingMore}
+                onClick={handleLoadMore}
+              >
+                {loadingMore ? 'Loading more...' : 'Load more'}
+              </button>
+            )}
+          </div>
         </div>
       )}
     </section>

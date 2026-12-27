@@ -135,6 +135,7 @@ export default function AddProblemPage() {
         error={error}
         cancelTo="/problems"
         onSubmit={handleCreate}
+        onQuotaUpdate={setGeminiQuota}
       />
     </section>
   );
