@@ -95,3 +95,27 @@ export const geminiRateLimiter = createRateLimiter({
   keyGenerator: userOrIpKey,
   message: 'Too many import/test-generation requests in a short time.',
 });
+
+export const roomRateLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000, // 5 minutes
+  max: 30,
+  keyPrefix: 'study-rooms',
+  keyGenerator: userOrIpKey,
+  message: 'Too many study room actions in a short time.',
+});
+
+export const problemWriteRateLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000, // 5 minutes
+  max: 30,
+  keyPrefix: 'problem-writes',
+  keyGenerator: userOrIpKey,
+  message: 'Too many problem updates in a short time.',
+});
+
+export const attemptWriteRateLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000, // 5 minutes
+  max: 90,
+  keyPrefix: 'attempt-writes',
+  keyGenerator: userOrIpKey,
+  message: 'Too many attempt saves in a short time.',
+});

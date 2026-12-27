@@ -4,10 +4,43 @@ import * as Y from 'yjs';
 import User from '../models/User.js';
 import StudyRoom from '../models/StudyRoom.js';
 import Attempt from '../models/Attempt.js';
+import { createCorsOriginChecker } from '../utils/corsConfig.js';
 
 const HOST_COLOR = '#ff6b6b';
 const GUEST_COLOR = '#4fc1ff';
 const SAVE_DEBOUNCE_MS = 800;
+
+// Socket.IO payload and burst rate limits
+const MAX_HTTP_BUFFER_SIZE = 128 * 1024; // 128 KB max Socket.IO frame
+const MAX_YJS_UPDATE_BYTES = 64 * 1024; // 64 KB max single Yjs update
+const MAX_ROOM_DOC_BYTES = 256 * 1024; // 256 KB max total Y.Doc state
+const MAX_AWARENESS_UPDATE_BYTES = 8 * 1024; // 8 KB max awareness update
+const YJS_RATE_WINDOW_MS = 5000;
+const YJS_RATE_MAX = 350; // >= 300 per 5 seconds so fast typing never hits false limits
+const AWARENESS_RATE_WINDOW_MS = 5000;
+const AWARENESS_RATE_MAX = 150;
+const CONTROL_RATE_WINDOW_MS = 10000;
+const CONTROL_RATE_MAX = 30;
+
+function createSocketRateLimiter() {
+  const buckets = new Map();
+  return function checkLimit(eventName, max, windowMs) {
+    const now = Date.now();
+    let bucket = buckets.get(eventName);
+    if (!bucket || now >= bucket.resetAt) {
+      bucket = { count: 0, resetAt: now + windowMs };
+      buckets.set(eventName, bucket);
+    }
+    bucket.count += 1;
+    if (bucket.count > max) {
+      return {
+        allowed: false,
+        retryAfterMs: Math.max(150, bucket.resetAt - now),
+      };
+    }
+    return { allowed: true, retryAfterMs: 0 };
+  };
+}
 
 // In-memory active room map: roomCode -> {
 //   roomId, problemId, hostId, guestId, hostName, guestName,
@@ -137,6 +170,7 @@ async function persistActiveRoom(roomCode) {
   }
 
   const stateBuffer = Buffer.from(Y.encodeStateAsUpdate(entry.ydoc));
+  entry.approxDocBytes = stateBuffer.byteLength;
   const codeText = entry.ydoc.getText('code').toString();
   const notepadText = entry.ydoc.getText('notepad').toString();
 
@@ -235,6 +269,7 @@ async function getOrLoadActiveRoom(roomDoc) {
     hostName: roomDoc.host?.name || 'Host',
     guestName: roomDoc.guest?.name || '',
     ydoc,
+    approxDocBytes: Y.encodeStateAsUpdate(ydoc).byteLength,
     clients: new Map(),
     notepadOpen: false,
     lastRunStatus: null,
@@ -352,16 +387,10 @@ export function clearActiveRoomsForTests() {
  * Attaches Socket.IO to the HTTP server with JWT authentication and Yjs sync.
  */
 export function attachStudySocket(httpServer) {
-  const rawOrigin = (process.env.CLIENT_ORIGIN || '').trim();
-  const corsOrigin = !rawOrigin
-    ? true
-    : rawOrigin.includes(',')
-      ? rawOrigin.split(',').map((s) => s.trim()).filter(Boolean)
-      : rawOrigin;
-
   const io = new Server(httpServer, {
+    maxHttpBufferSize: MAX_HTTP_BUFFER_SIZE,
     cors: {
-      origin: corsOrigin,
+      origin: createCorsOriginChecker(),
       credentials: true,
     },
   });
@@ -403,6 +432,7 @@ export function attachStudySocket(httpServer) {
 
   io.on('connection', (socket) => {
     const user = socket.data.user;
+    const checkSocketLimit = createSocketRateLimiter();
 
     async function leaveCurrentRoom() {
       const code = socket.data.roomCode;
@@ -590,7 +620,9 @@ export function attachStudySocket(httpServer) {
       }
     });
 
-    // Apply incremental Yjs CRDT update (for both code and shared notepad)
+    // Apply incremental Yjs CRDT update (for both code and shared notepad).
+    // Never silently drop a rejected update: notify the sender with
+    // `room:resync-needed` so the client warns the user and runs two-way resync.
     socket.on('yjs:update', ({ roomCode, update } = {}) => {
       const code = String(roomCode || '');
       if (!code || socket.data.roomCode !== code) return;
@@ -598,11 +630,51 @@ export function attachStudySocket(httpServer) {
       const entry = activeRooms.get(code);
       if (!entry || !entry.clients.has(socket.id)) return;
 
+      const rl = checkSocketLimit('yjs:update', YJS_RATE_MAX, YJS_RATE_WINDOW_MS);
+      if (!rl.allowed) {
+        socket.emit('room:resync-needed', {
+          roomCode: code,
+          code: 'YJS_RATE_LIMITED',
+          reason:
+            'Too many rapid edits — resyncing your editor with the study room so no text is lost.',
+          retryAfterMs: rl.retryAfterMs,
+        });
+        return;
+      }
+
       const bytes = toUint8Array(update);
       if (!bytes || bytes.length === 0) return;
 
+      if (bytes.byteLength > MAX_YJS_UPDATE_BYTES) {
+        socket.emit('room:resync-needed', {
+          roomCode: code,
+          code: 'YJS_UPDATE_TOO_LARGE',
+          reason:
+            'That edit exceeded the 64 KB single-update limit — resyncing your editor with the room.',
+          retryAfterMs: 0,
+        });
+        return;
+      }
+
+      const approxNext = (entry.approxDocBytes || 0) + bytes.byteLength;
+      if (approxNext > MAX_ROOM_DOC_BYTES) {
+        const exactCurrent = Y.encodeStateAsUpdate(entry.ydoc).byteLength;
+        entry.approxDocBytes = exactCurrent;
+        if (exactCurrent + bytes.byteLength > MAX_ROOM_DOC_BYTES) {
+          socket.emit('room:resync-needed', {
+            roomCode: code,
+            code: 'ROOM_DOC_TOO_LARGE',
+            reason:
+              'Study room reached the 256 KB document limit — resyncing with the room.',
+            retryAfterMs: 0,
+          });
+          return;
+        }
+      }
+
       try {
         Y.applyUpdate(entry.ydoc, bytes, socket.id);
+        entry.approxDocBytes = (entry.approxDocBytes || 0) + bytes.byteLength;
         socket.to(code).emit('yjs:update', {
           roomCode: code,
           update: Buffer.from(bytes),
@@ -624,6 +696,12 @@ export function attachStudySocket(httpServer) {
         scheduleRoomPersist(code);
       } catch (err) {
         console.error(`[StudyRoom] Invalid Yjs update in ${code}:`, err.message);
+        socket.emit('room:resync-needed', {
+          roomCode: code,
+          code: 'YJS_INVALID_UPDATE',
+          reason: 'Sync hiccup detected — resyncing your editor with the room.',
+          retryAfterMs: 250,
+        });
       }
     });
 
@@ -631,6 +709,13 @@ export function attachStudySocket(httpServer) {
     socket.on('awareness:update', ({ roomCode, update, clientId } = {}) => {
       const code = String(roomCode || '');
       if (!code || socket.data.roomCode !== code) return;
+
+      const rl = checkSocketLimit(
+        'awareness:update',
+        AWARENESS_RATE_MAX,
+        AWARENESS_RATE_WINDOW_MS
+      );
+      if (!rl.allowed) return;
 
       const entry = activeRooms.get(code);
       const client = entry?.clients.get(socket.id);
@@ -641,7 +726,9 @@ export function attachStudySocket(httpServer) {
       }
 
       const bytes = toUint8Array(update);
-      if (!bytes || bytes.length === 0) return;
+      if (!bytes || bytes.length === 0 || bytes.byteLength > MAX_AWARENESS_UPDATE_BYTES) {
+        return;
+      }
 
       socket.to(code).emit('awareness:update', {
         roomCode: code,
@@ -653,6 +740,10 @@ export function attachStudySocket(httpServer) {
     socket.on('notepad:toggle', ({ roomCode, open } = {}) => {
       const code = String(roomCode || '');
       if (!code || socket.data.roomCode !== code) return;
+
+      if (!checkSocketLimit('control', CONTROL_RATE_MAX, CONTROL_RATE_WINDOW_MS).allowed) {
+        return;
+      }
 
       const entry = activeRooms.get(code);
       const client = entry?.clients.get(socket.id);
@@ -669,6 +760,10 @@ export function attachStudySocket(httpServer) {
     socket.on('run:status', ({ roomCode, mode, state, passedCount, totalCount, runtimeMs, summary } = {}) => {
       const code = String(roomCode || '');
       if (!code || socket.data.roomCode !== code) return;
+
+      if (!checkSocketLimit('control', CONTROL_RATE_MAX, CONTROL_RATE_WINDOW_MS).allowed) {
+        return;
+      }
 
       const entry = activeRooms.get(code);
       const client = entry?.clients.get(socket.id);
@@ -696,6 +791,10 @@ export function attachStudySocket(httpServer) {
       const code = String(roomCode || '');
       if (!code || socket.data.roomCode !== code) {
         ack?.({ ok: false, error: 'Not in room.' });
+        return;
+      }
+      if (!checkSocketLimit('control', CONTROL_RATE_MAX, CONTROL_RATE_WINDOW_MS).allowed) {
+        ack?.({ ok: false, error: 'Too many save requests. Please wait a moment.' });
         return;
       }
       try {

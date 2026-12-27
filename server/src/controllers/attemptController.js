@@ -4,6 +4,8 @@ import Problem from '../models/Problem.js';
 
 const ALLOWED_STATUSES = new Set(['in_progress', 'passed', 'failed']);
 const MAX_NOTES_LENGTH = 10000;
+const MAX_CODE_LENGTH = 100000;
+const MAX_DRY_RUN_INPUT_BYTES = 50000;
 
 function userCanAccessProblem(problem, userId) {
   if (!problem) return false;
@@ -49,6 +51,24 @@ export async function saveAttempt(req, res, next) {
       return res.status(400).json({
         error: `Notes must be ${MAX_NOTES_LENGTH.toLocaleString('en-US')} characters or fewer.`,
       });
+    }
+    if (typeof code === 'string' && code.length > MAX_CODE_LENGTH) {
+      return res.status(400).json({
+        error: `Code must be ${MAX_CODE_LENGTH.toLocaleString('en-US')} characters or fewer.`,
+      });
+    }
+    if (dryRunInput !== undefined && dryRunInput !== null) {
+      let serializedDryRun = '';
+      try {
+        serializedDryRun = JSON.stringify(dryRunInput);
+      } catch {
+        return res.status(400).json({ error: 'dryRunInput must be valid JSON.' });
+      }
+      if (serializedDryRun.length > MAX_DRY_RUN_INPUT_BYTES) {
+        return res.status(400).json({
+          error: `Dry run input must be ${MAX_DRY_RUN_INPUT_BYTES.toLocaleString('en-US')} bytes or smaller.`,
+        });
+      }
     }
 
     const problem = await Problem.findOne({ slug });

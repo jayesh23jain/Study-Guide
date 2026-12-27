@@ -5,6 +5,16 @@ import { closeAndDeleteActiveRoom } from '../realtime/studySocket.js';
 
 const ALLOWED_DIFFICULTIES = ['Easy', 'Medium', 'Hard'];
 const JS_IDENTIFIER_RE = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/;
+const MAX_TITLE_LENGTH = 200;
+const MAX_STATEMENT_LENGTH = 30000;
+const MAX_STARTER_CODE_LENGTH = 20000;
+const MAX_AI_CODE_LENGTH = 50000;
+const MAX_CONSTRAINTS_COUNT = 50;
+const MAX_PARAMS_COUNT = 20;
+const MAX_CONCEPTS_COUNT = 30;
+const MAX_EXAMPLES_COUNT = 20;
+const MAX_TESTS_COUNT = 100;
+const MAX_SEED_TESTS_COUNT = 20;
 
 function isOwnedByUser(problem, userId) {
   return Boolean(
@@ -149,8 +159,30 @@ function validateUserProblemBody(body = {}) {
   if (!title || !String(title).trim()) {
     return { error: 'Title is required.' };
   }
+  if (String(title).trim().length > MAX_TITLE_LENGTH) {
+    return { error: `Title must be ${MAX_TITLE_LENGTH} characters or fewer.` };
+  }
   if (!statement || !String(statement).trim()) {
     return { error: 'Problem statement is required.' };
+  }
+  if (String(statement).trim().length > MAX_STATEMENT_LENGTH) {
+    return {
+      error: `Problem statement must be ${MAX_STATEMENT_LENGTH.toLocaleString('en-US')} characters or fewer.`,
+    };
+  }
+  if (String(starterCode || '').length > MAX_STARTER_CODE_LENGTH) {
+    return {
+      error: `Starter code must be ${MAX_STARTER_CODE_LENGTH.toLocaleString('en-US')} characters or fewer.`,
+    };
+  }
+  if (Array.isArray(constraints) && constraints.length > MAX_CONSTRAINTS_COUNT) {
+    return { error: `At most ${MAX_CONSTRAINTS_COUNT} constraints are allowed.` };
+  }
+  if (Array.isArray(params) && params.length > MAX_PARAMS_COUNT) {
+    return { error: `At most ${MAX_PARAMS_COUNT} parameters are allowed.` };
+  }
+  if (Array.isArray(examples) && examples.length > MAX_EXAMPLES_COUNT) {
+    return { error: `At most ${MAX_EXAMPLES_COUNT} examples are allowed.` };
   }
   if (!ALLOWED_DIFFICULTIES.includes(difficulty)) {
     return { error: 'Difficulty must be Easy, Medium, or Hard.' };
@@ -194,7 +226,8 @@ function validateUserProblemBody(body = {}) {
     Array.isArray(concepts) ? concepts : String(concepts).split(',')
   )
     .map((c) => String(c).trim())
-    .filter(Boolean);
+    .filter(Boolean)
+    .slice(0, MAX_CONCEPTS_COUNT);
 
   const cleanConstraints = normalizeConstraints(constraints);
   const cleanStarterCode = String(starterCode).trim()
@@ -570,6 +603,34 @@ export async function saveGeneratedTests(req, res, next) {
       verificationNote,
       easierProblem: easierPayload,
     } = req.body || {};
+
+    // Enforce size/count caps on generated payloads
+    if (Array.isArray(tests) && tests.length > MAX_TESTS_COUNT) {
+      return res.status(400).json({
+        error: `At most ${MAX_TESTS_COUNT} stored tests are allowed.`,
+      });
+    }
+    if (Array.isArray(seedTests) && seedTests.length > MAX_SEED_TESTS_COUNT) {
+      return res.status(400).json({
+        error: `At most ${MAX_SEED_TESTS_COUNT} seed tests are allowed.`,
+      });
+    }
+    if (Array.isArray(constraints) && constraints.length > MAX_CONSTRAINTS_COUNT) {
+      return res.status(400).json({
+        error: `At most ${MAX_CONSTRAINTS_COUNT} constraints are allowed.`,
+      });
+    }
+    for (const [label, val] of [
+      ['referenceSolution', referenceSolution],
+      ['bruteForceSolution', bruteForceSolution],
+      ['inputGenerator', inputGenerator],
+    ]) {
+      if (typeof val === 'string' && val.length > MAX_AI_CODE_LENGTH) {
+        return res.status(400).json({
+          error: `${label} must be ${MAX_AI_CODE_LENGTH.toLocaleString('en-US')} characters or fewer.`,
+        });
+      }
+    }
 
     // Stage 3 updates ONLY the linked hidden easier problem without touching main tests
     if (stage !== 3) {

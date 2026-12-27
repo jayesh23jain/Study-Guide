@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; worker-src blob:; connect-src 'none';"
+    />
+    <title>Study Guide Code Sandbox</title>
+  </head>
+  <body>
+    <script>
+      (function () {
+        'use strict';
+
+        // Runs inside <iframe sandbox="allow-scripts" src="/sandbox.html"> (NO allow-same-origin).
+        // Because the iframe has an opaque `null` origin and CSP `connect-src 'none'`,
+        // every Blob Worker spawned here is completely isolated from the app's storage,
+        // cookies, DOM, and network.
+        var activeWorkers = new Map();
+
+        function cleanup(runNonce) {
+          var entry = activeWorkers.get(runNonce);
+          if (!entry) return;
+          activeWorkers.delete(runNonce);
+          try {
+            entry.worker.terminate();
+          } catch (_) {
+            // ignore
+          }
+          try {
+            URL.revokeObjectURL(entry.blobUrl);
+          } catch (_) {
+            // ignore
+          }
+        }
+
+        window.addEventListener('message', function (event) {
+          if (event.source !== window.parent) return;
+          var data = event.data;
+          if (!data || typeof data !== 'object') return;
+
+          if (data.type === 'sandbox:ping') {
+            window.parent.postMessage({ type: 'sandbox:ready' }, '*');
+            return;
+          }
+
+          if (data.type === 'sandbox:abort') {
+            if (typeof data.runNonce === 'string') {
+              cleanup(data.runNonce);
+            }
+            return;
+          }
+
+          if (data.type !== 'sandbox:exec') return;
+
+          var runNonce = data.runNonce;
+          var workerScript = data.workerScript;
+          var payload = data.payload;
+
+          if (
+            typeof runNonce !== 'string' ||
+            !runNonce ||
+            typeof workerScript !== 'string'
+          ) {
+            return;
+          }
+
+          cleanup(runNonce);
+
+          var blobUrl = '';
+          try {
+            var blob = new Blob([workerScript], { type: 'text/javascript' });
+            blobUrl = URL.createObjectURL(blob);
+            var worker = new Worker(blobUrl);
+            activeWorkers.set(runNonce, { worker: worker, blobUrl: blobUrl });
+
+            worker.onmessage = function (ev) {
+              var msg = ev.data;
+              // Reject any message that does not carry the private per-run nonce
+              if (!msg || typeof msg !== 'object' || msg.__sandboxNonce !== runNonce) {
+                return;
+              }
+              cleanup(runNonce);
+              window.parent.postMessage(
+                {
+                  type: 'sandbox:result',
+                  runNonce: runNonce,
+                  result: msg.payload,
+                },
+                '*'
+              );
+            };
+
+            worker.onerror = function (ev) {
+              cleanup(runNonce);
+              window.parent.postMessage(
+                {
+                  type: 'sandbox:worker-error',
+                  runNonce: runNonce,
+                  message:
+                    (ev && ev.message) || 'Code execution failed in sandboxed worker.',
+                },
+                '*'
+              );
+            };
+
+            worker.postMessage({ runNonce: runNonce, payload: payload });
+          } catch (err) {
+            if (blobUrl) {
+              try {
+                URL.revokeObjectURL(blobUrl);
+              } catch (_) {
+                // ignore
+              }
+            }
+            cleanup(runNonce);
+            window.parent.postMessage(
+              {
+                type: 'sandbox:worker-error',
+                runNonce: runNonce,
+                message:
+                  (err && err.message) ||
+                  'Could not launch sandboxed Web Worker.',
+              },
+              '*'
+            );
+          }
+        });
+
+        window.parent.postMessage({ type: 'sandbox:ready' }, '*');
+      })();
+    </script>
+  </body>
+</html>

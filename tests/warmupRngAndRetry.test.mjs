@@ -108,40 +108,28 @@ test('Retry re-verifies an already-saved unverified warm-up with 0 AI calls, and
   const fetchCalls = [];
   let workerMode = 'pass';
 
-  class FakeWorker {
-    postMessage(payload) {
-      queueMicrotask(() => {
-        if (workerMode === 'fail-saved-then-pass-ai' && payload.functionName === 'brokenSaved') {
-          this.onmessage?.({
-            data: {
-              verificationStatus: 'unverified',
-              verificationNote: 'Still mismatched',
-              tests: [],
-              seedTests: [],
-              tierWarnings: [],
-            },
-          });
-        } else {
-          this.onmessage?.({
-            data: {
-              verificationStatus: 'verified',
-              verificationNote: '',
-              tests: payload.examples || [],
-              seedTests: [],
-              tierWarnings: [],
-            },
-          });
-        }
-      });
+  const fakeVerifyBundle = async (payload) => {
+    if (workerMode === 'fail-saved-then-pass-ai' && payload.functionName === 'brokenSaved') {
+      return {
+        verificationStatus: 'unverified',
+        verificationNote: 'Still mismatched',
+        tests: [],
+        seedTests: [],
+        tierWarnings: [],
+      };
     }
-    terminate() {}
-  }
+    return {
+      verificationStatus: 'verified',
+      verificationNote: '',
+      tests: payload.examples || [],
+      seedTests: [],
+      tierWarnings: [],
+    };
+  };
 
-  const prevWorker = globalThis.Worker;
   const prevFetch = globalThis.fetch;
   const prevWindow = globalThis.window;
 
-  globalThis.Worker = FakeWorker;
   globalThis.window = {
     localStorage: {
       getItem: () => 'fake-jwt',
@@ -198,24 +186,27 @@ test('Retry re-verifies an already-saved unverified warm-up with 0 AI calls, and
     // Case A: Already-saved unverified warm-up passes local re-verification -> 0 AI calls!
     fetchCalls.length = 0;
     workerMode = 'pass';
-    const resNoAi = await runStage3({
-      slug: 'parent-prob',
-      title: 'Parent Problem',
-      statement: 'Solve it.',
-      source: 'user',
-      isEasierProblem: false,
-      easierProblemStatus: 'unverified',
-      savedUnverifiedEasier: {
-        title: 'Saved Warm-up',
-        statement: 'Sum array',
-        functionName: 'sumArray',
-        params: [{ name: 'nums', type: 'int[]' }],
-        examples: [{ input: { nums: [1, 2] }, expected: 3 }],
-        referenceSolution: 'function sumArray(nums) { return nums.reduce((a, b) => a + b, 0); }',
-        bruteForceSolution: 'function sumArray(nums) { return nums.reduce((a, b) => a + b, 0); }',
-        inputGenerator: 'function generateInput(rng) { return { nums: [rng.int(1, 5)] }; }',
+    const resNoAi = await runStage3(
+      {
+        slug: 'parent-prob',
+        title: 'Parent Problem',
+        statement: 'Solve it.',
+        source: 'user',
+        isEasierProblem: false,
+        easierProblemStatus: 'unverified',
+        savedUnverifiedEasier: {
+          title: 'Saved Warm-up',
+          statement: 'Sum array',
+          functionName: 'sumArray',
+          params: [{ name: 'nums', type: 'int[]' }],
+          examples: [{ input: { nums: [1, 2] }, expected: 3 }],
+          referenceSolution: 'function sumArray(nums) { return nums.reduce((a, b) => a + b, 0); }',
+          bruteForceSolution: 'function sumArray(nums) { return nums.reduce((a, b) => a + b, 0); }',
+          inputGenerator: 'function generateInput(rng) { return { nums: [rng.int(1, 5)] }; }',
+        },
       },
-    });
+      { verifyBundle: fakeVerifyBundle }
+    );
 
     assert.equal(resNoAi.reverifiedWithoutAi, true);
     assert.equal(
@@ -232,24 +223,27 @@ test('Retry re-verifies an already-saved unverified warm-up with 0 AI calls, and
     // Case B: Saved unverified warm-up STILL fails -> falls back to 1 AI call
     fetchCalls.length = 0;
     workerMode = 'fail-saved-then-pass-ai';
-    const resFallback = await runStage3({
-      slug: 'parent-prob',
-      title: 'Parent Problem',
-      statement: 'Solve it.',
-      source: 'user',
-      isEasierProblem: false,
-      easierProblemStatus: 'unverified',
-      savedUnverifiedEasier: {
-        title: 'Broken Saved Warm-up',
-        statement: 'Broken',
-        functionName: 'brokenSaved',
-        params: [{ name: 'nums', type: 'int[]' }],
-        examples: [{ input: { nums: [1] }, expected: 1 }],
-        referenceSolution: 'function brokenSaved(nums) { return 0; }',
-        bruteForceSolution: 'function brokenSaved(nums) { return 1; }',
-        inputGenerator: 'function generateInput(rng) { return { nums: [rng.int(1, 5)] }; }',
+    const resFallback = await runStage3(
+      {
+        slug: 'parent-prob',
+        title: 'Parent Problem',
+        statement: 'Solve it.',
+        source: 'user',
+        isEasierProblem: false,
+        easierProblemStatus: 'unverified',
+        savedUnverifiedEasier: {
+          title: 'Broken Saved Warm-up',
+          statement: 'Broken',
+          functionName: 'brokenSaved',
+          params: [{ name: 'nums', type: 'int[]' }],
+          examples: [{ input: { nums: [1] }, expected: 1 }],
+          referenceSolution: 'function brokenSaved(nums) { return 0; }',
+          bruteForceSolution: 'function brokenSaved(nums) { return 1; }',
+          inputGenerator: 'function generateInput(rng) { return { nums: [rng.int(1, 5)] }; }',
+        },
       },
-    });
+      { verifyBundle: fakeVerifyBundle }
+    );
 
     assert.equal(resFallback.reverifiedWithoutAi, false);
     assert.equal(
@@ -258,7 +252,6 @@ test('Retry re-verifies an already-saved unverified warm-up with 0 AI calls, and
       'Must call AI once when saved warm-up still fails verification'
     );
   } finally {
-    globalThis.Worker = prevWorker;
     globalThis.fetch = prevFetch;
     globalThis.window = prevWindow;
   }

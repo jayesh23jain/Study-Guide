@@ -1,74 +1,74 @@
 /**
  * Main-thread controller for Phase 3 Dry Run.
  *
- * Key behavior:
- * - Worker is spawned ONLY when Dry run is clicked (lazy-loading Babel).
- * - Reports phase "preparing" while Babel loads & instruments the code.
- * - Starts the strict 3-second timeout ONLY after the worker posts
- *   `{ phase: "running" }` (so Babel load time never eats into the 3s budget).
+ * Two-stage security & timing architecture:
+ * 1. Stage 1 ("preparing"): Lazy-loads `@babel/standalone` inside
+ *    `dryRun.worker.js` to parse & instrument the AST ONLY (never runs user code).
+ * 2. Stage 2 ("running"): Passes the instrumented code into the opaque-origin
+ *    `/sandbox.html` Blob Worker (`runDryRunInstrumentedInSandbox`) and starts
+ *    the strict 3-second timeout ONLY NOW (so Babel load time never eats into
+ *    the 3s budget, and user code never runs outside the sandbox).
  */
+
+import { runDryRunInstrumentedInSandbox } from './sandboxBridge.js';
 
 export const DRY_RUN_TIMEOUT_MS = 3000;
 
-export function runDryRunInWorker({
-  code,
-  functionName = '',
-  args = [],
-  timeoutMs = DRY_RUN_TIMEOUT_MS,
-  onPhaseChange = null,
-}) {
+function instrumentInBabelWorker({ code, functionName }) {
   return new Promise((resolve) => {
-    onPhaseChange?.('preparing');
-
     const worker = new Worker(
       new URL('../workers/dryRun.worker.js', import.meta.url),
       { type: 'module' }
     );
 
     let settled = false;
-    let timer = null;
-
     const finish = (payload) => {
       if (settled) return;
       settled = true;
-      if (timer) clearTimeout(timer);
       worker.terminate();
       resolve(payload);
     };
 
-    worker.onmessage = (event) => {
-      const msg = event.data || {};
-
-      if (msg.phase === 'running') {
-        // Start the 3-second execution timeout ONLY after Babel has loaded & instrumented!
-        onPhaseChange?.('running');
-        timer = setTimeout(() => {
-          finish({
-            status: 'timeout',
-            errorName: 'TimeLimitExceeded',
-            error: `Dry run timed out after ${timeoutMs / 1000}s — possible infinite loop.`,
-            steps: [],
-            truncated: false,
-            runtimeMs: timeoutMs,
-          });
-        }, timeoutMs);
-        return;
-      }
-
-      finish(msg);
-    };
+    worker.onmessage = (event) => finish(event.data || {});
 
     worker.onerror = (event) => {
       finish({
+        phase: 'done',
         status: 'error',
         errorName: 'WorkerError',
-        error: event.message || 'Dry run worker failed.',
+        error: event.message || 'Dry run instrumentation worker failed.',
         steps: [],
         truncated: false,
         runtimeMs: 0,
       });
     };
 
-    worker.postMessage({ code, functionName, args });
+    worker.postMessage({ code, functionName });
   });
+}
+
+export async function runDryRunInWorker({
+  code,
+  functionName = '',
+  args = [],
+  timeoutMs = DRY_RUN_TIMEOUT_MS,
+  onPhaseChange = null,
+}) {
+  onPhaseChange?.('preparing');
+
+  const prep = await instrumentInBabelWorker({ code, functionName });
+  if (prep.phase !== 'instrumented' || prep.status !== 'ok') {
+    return prep;
+  }
+
+  // Start the strict 3-second timeout ONLY after Babel has finished instrumenting
+  onPhaseChange?.('running');
+  return runDryRunInstrumentedInSandbox(
+    {
+      instrumentedCode: prep.instrumentedCode,
+      targetName: prep.targetName,
+      args,
+    },
+    timeoutMs
+  );
 }

@@ -8,6 +8,7 @@ import {
   deleteProblem,
 } from '../controllers/problemController.js';
 import { optionalAuth, requireAuth } from '../middleware/authMiddleware.js';
+import { problemWriteRateLimiter } from '../middleware/rateLimit.js';
 
 const router = Router();
 
@@ -15,10 +16,15 @@ const router = Router();
 // Reads use optionalAuth (public samples + private user problems when logged in).
 // Mutations require login and verify ownership in problemController.
 router.get('/', optionalAuth, listProblems);
-router.post('/', requireAuth, createProblem);
+router.post('/', requireAuth, problemWriteRateLimiter, createProblem);
 router.get('/:slug', optionalAuth, getProblemBySlug);
-router.put('/:slug', requireAuth, updateProblem);
-router.delete('/:slug', requireAuth, deleteProblem);
-router.put('/:slug/generated-tests', requireAuth, saveGeneratedTests);
+router.put('/:slug', requireAuth, problemWriteRateLimiter, updateProblem);
+router.delete('/:slug', requireAuth, problemWriteRateLimiter, deleteProblem);
+router.put(
+  '/:slug/generated-tests',
+  requireAuth,
+  problemWriteRateLimiter,
+  saveGeneratedTests
+);
 
 export default router;

@@ -88,6 +88,7 @@ export default function StudyRoomPage() {
   const [copiedLink, setCopiedLink] = useState(false);
   const [hostActionBusy, setHostActionBusy] = useState(false);
   const [hostNotice, setHostNotice] = useState('');
+  const [syncWarning, setSyncWarning] = useState('');
   const [partnerRunStatus, setPartnerRunStatus] = useState(null);
 
   // Shared Yjs doc + Awareness (persists across disconnects/reconnects and React StrictMode!)
@@ -96,6 +97,7 @@ export default function StudyRoomPage() {
   const roomSyncedRef = useRef(false);
   const activeRoomCodeRef = useRef(urlRoomCode);
   const latestCodeRef = useRef('');
+  const flushLocalUpdatesRef = useRef(null);
 
   // Local Web Worker runner state (never modifies solo attempts!)
   const [rawInputs, setRawInputs] = useState({});
@@ -208,6 +210,32 @@ export default function StudyRoomPage() {
       });
     };
 
+    let pendingLocalUpdates = [];
+    let batchFlushTimer = null;
+    let resyncTimer = null;
+    let skipOversizedPushOnce = false;
+
+    const flushPendingLocalUpdates = () => {
+      if (batchFlushTimer) {
+        clearTimeout(batchFlushTimer);
+        batchFlushTimer = null;
+      }
+      if (pendingLocalUpdates.length === 0) return;
+      if (!socket.connected || !roomSyncedRef.current) return;
+
+      const merged =
+        pendingLocalUpdates.length === 1
+          ? pendingLocalUpdates[0]
+          : Y.mergeUpdates(pendingLocalUpdates);
+      pendingLocalUpdates = [];
+
+      socket.emit('yjs:update', {
+        roomCode: activeRoomCodeRef.current,
+        update: merged,
+      });
+    };
+    flushLocalUpdatesRef.current = flushPendingLocalUpdates;
+
     socket.on('connect', sendJoinWithStateVector);
 
     socket.on('disconnect', () => {
@@ -231,9 +259,11 @@ export default function StudyRoomPage() {
 
       // Mark joined before flushing local offline diff so live updates stay in order
       roomSyncedRef.current = true;
+      pendingLocalUpdates = [];
 
       // Send any offline or pre-sync local edits that the server is missing
-      if (payload.serverStateVector) {
+      // (unless we just resynced after an oversized-paste rejection to avoid looping).
+      if (payload.serverStateVector && !skipOversizedPushOnce) {
         const clientDiff = Y.encodeStateAsUpdate(
           ydoc,
           new Uint8Array(payload.serverStateVector)
@@ -246,6 +276,7 @@ export default function StudyRoomPage() {
           });
         }
       }
+      skipOversizedPushOnce = false;
 
       awareness.setLocalStateField('user', {
         name: user.name,
@@ -274,6 +305,37 @@ export default function StudyRoomPage() {
       if (payload.lastRunStatus && payload.lastRunStatus.userId !== user._id) {
         setPartnerRunStatus(payload.lastRunStatus);
       }
+    });
+
+    // Never silently lose edits when the server rejects a Yjs update (rate limit or size cap):
+    // show a clear warning and trigger a two-way Yjs state-vector resync.
+    socket.on('room:resync-needed', ({ code, reason, retryAfterMs } = {}) => {
+      if (batchFlushTimer) {
+        clearTimeout(batchFlushTimer);
+        batchFlushTimer = null;
+      }
+      pendingLocalUpdates = [];
+      roomSyncedRef.current = false;
+
+      const isSizeRejection =
+        code === 'YJS_UPDATE_TOO_LARGE' || code === 'ROOM_DOC_TOO_LARGE';
+      skipOversizedPushOnce = isSizeRejection;
+
+      setSyncWarning(
+        isSizeRejection
+          ? `${reason || 'Edit exceeded study room size limit.'} Your editor has been resynced; trim large pastes to keep syncing.`
+          : reason ||
+              'Sync limit reached — resyncing your editor with the study room.'
+      );
+
+      if (resyncTimer) clearTimeout(resyncTimer);
+      const waitMs = Math.min(Math.max(Number(retryAfterMs) || 300, 150), 5000);
+      resyncTimer = setTimeout(() => {
+        resyncTimer = null;
+        if (socket.connected) {
+          sendJoinWithStateVector();
+        }
+      }, waitMs);
     });
 
     socket.on('yjs:update', ({ update }) => {
@@ -342,15 +404,17 @@ export default function StudyRoomPage() {
       if (error) setRoomError(error);
     });
 
-    // Forward local Yjs edits only after room:sync completes; edits made while
-    // connecting/reconnecting stay in ydoc and flush automatically via room:sync diff.
+    // Micro-batch rapid local Yjs edits (25ms) so fast typing stays smooth and
+    // well within socket burst limits; edits while disconnected stay in ydoc and
+    // flush automatically via two-way room:sync diff.
     const handleLocalDocUpdate = (update, origin) => {
       if (origin === 'remote') return;
-      if (socket.connected && roomSyncedRef.current) {
-        socket.emit('yjs:update', {
-          roomCode: activeRoomCodeRef.current,
-          update,
-        });
+      if (!socket.connected || !roomSyncedRef.current) return;
+      pendingLocalUpdates.push(update);
+      if (pendingLocalUpdates.length >= 25) {
+        flushPendingLocalUpdates();
+      } else if (!batchFlushTimer) {
+        batchFlushTimer = setTimeout(flushPendingLocalUpdates, 25);
       }
     };
     ydoc.on('update', handleLocalDocUpdate);
@@ -372,6 +436,10 @@ export default function StudyRoomPage() {
     return () => {
       // Important: Do NOT destroy ydoc/awareness here — React <StrictMode> runs this
       // cleanup and immediately remounts with the same collabSession!
+      if (batchFlushTimer) clearTimeout(batchFlushTimer);
+      if (resyncTimer) clearTimeout(resyncTimer);
+      flushPendingLocalUpdates();
+      flushLocalUpdatesRef.current = null;
       roomSyncedRef.current = false;
       ydoc.off('update', handleLocalDocUpdate);
       awareness.off('update', handleAwarenessUpdate);
@@ -453,6 +521,7 @@ export default function StudyRoomPage() {
 
   function handleSaveNow() {
     if (!socketRef.current?.connected || savingNow) return;
+    flushLocalUpdatesRef.current?.();
     setSavingNow(true);
     socketRef.current.emit(
       'room:save-now',
@@ -983,6 +1052,31 @@ export default function StudyRoomPage() {
           )}
         </div>
       </header>
+
+      {/* Warning banner when a Yjs update was rejected and resynced */}
+      {syncWarning && (
+        <div
+          className="verify-warning-banner"
+          role="alert"
+          style={{
+            margin: '6px 12px 0',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+          }}
+        >
+          <span>{syncWarning}</span>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => setSyncWarning('')}
+            aria-label="Dismiss sync warning"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Narrow-screen pane switcher (<= 860px) */}
       <div className="mobile-pane-tabs" role="tablist" aria-label="Study room sections">

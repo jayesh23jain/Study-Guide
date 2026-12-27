@@ -287,7 +287,10 @@ async function saveStage3Easier(problemSlug, ep, verification) {
  * ONLY if no saved warm-up exists or local re-verification still fails.
  * Never makes an easier problem for an easier problem.
  */
-export async function runStage3(problem, { onProgress } = {}) {
+export async function runStage3(
+  problem,
+  { onProgress, verifyBundle = verifyBundleInWorker } = {}
+) {
   const startedAt = performance.now();
 
   if (problem.isEasierProblem || problem.easierProblemStatus === 'verified') {
@@ -308,7 +311,7 @@ export async function runStage3(problem, { onProgress } = {}) {
     savedEp?.inputGenerator
   ) {
     onProgress?.('Re-verifying saved warm-up in browser Web Worker (no AI call)...');
-    const recheck = await verifyBundleInWorker({
+    const recheck = await verifyBundle({
       functionName: savedEp.functionName,
       params: savedEp.params || [],
       constraints: savedEp.constraints || [],
@@ -354,7 +357,7 @@ export async function runStage3(problem, { onProgress } = {}) {
   const ep = data.easierProblem;
 
   onProgress?.('Verifying warm-up problem in browser Web Worker...');
-  const verification = await verifyBundleInWorker({
+  const verification = await verifyBundle({
     functionName: ep.functionName,
     params: ep.params || [],
     constraints: ep.constraints || [],

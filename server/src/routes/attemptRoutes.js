@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { requireAuth } from '../middleware/authMiddleware.js';
+import { attemptWriteRateLimiter } from '../middleware/rateLimit.js';
 import {
   saveAttempt,
   startFreshAttempt,
@@ -15,10 +16,10 @@ const router = Router();
 router.use(requireAuth);
 
 router.get('/', listAttempts);
-router.post('/save', saveAttempt);
-router.post('/start-fresh', startFreshAttempt);
+router.post('/save', attemptWriteRateLimiter, saveAttempt);
+router.post('/start-fresh', attemptWriteRateLimiter, startFreshAttempt);
 router.get('/active/:slug', getActiveAttempt);
 router.get('/:id', getAttemptById);
-router.delete('/:id', deleteAttempt);
+router.delete('/:id', attemptWriteRateLimiter, deleteAttempt);
 
 export default router;

@@ -11,38 +11,40 @@ import hintRoutes from './routes/hintRoutes.js';
 import explanationRoutes from './routes/explanationRoutes.js';
 import roomRoutes from './routes/roomRoutes.js';
 import aiRoutes from './routes/aiRoutes.js';
+import { securityHeaders } from './middleware/securityHeaders.js';
+import { createCorsOriginChecker } from './utils/corsConfig.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const CLIENT_DIST_DIR = path.resolve(__dirname, '../../client/dist');
 const CLIENT_INDEX_HTML = path.join(CLIENT_DIST_DIR, 'index.html');
 
-function parseAllowedOrigins() {
-  const raw = (process.env.CLIENT_ORIGIN || '').trim();
-  if (!raw) return true; // same-origin or local dev proxy
-  const list = raw
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return list.length === 1 ? list[0] : list;
-}
-
 // Keeping Express app setup separate from app.listen() (in index.js)
 // makes routes easy to test without starting a real network port.
 const app = express();
 
+// Do not leak framework header
+app.disable('x-powered-by');
+
 // Trust the first reverse proxy (Render, etc.) so rate limits see real client IPs
 app.set('trust proxy', 1);
 
-// Allow requests from our React dev server or configured production origin(s)
+// Apply security headers (including strict CSP without unsafe-eval on main app,
+// and isolated policy on /sandbox.html)
+app.use(securityHeaders);
+
+// Restrict CORS strictly to configured origin(s) or local dev Vite origin
 app.use(
   cors({
-    origin: parseAllowedOrigins(),
+    origin: createCorsOriginChecker(),
   })
 );
 
-// Parse incoming JSON request bodies (15mb supports base64 image/PDF uploads up to 10MB)
-app.use(express.json({ limit: '15mb' }));
+// Route-specific JSON size limits so image/PDF extraction (up to 10MB base64)
+// and generated test bundles still work while every other route stays capped at 256kb.
+app.use('/api/ai/extract-problem', express.json({ limit: '15mb' }));
+app.use('/api/problems/:slug/generated-tests', express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '256kb' }));
 
 // Mount API routes
 app.use('/api/health', healthRoutes);
@@ -61,7 +63,7 @@ app.use('/api', (req, res) => {
   });
 });
 
-// In production (single-service deploy on Render), serve the built React app
+// In production (single-service deploy), serve the built React app
 // from the same origin as REST + Socket.IO so WebSockets work with zero CORS friction.
 const shouldServeClient =
   (process.env.NODE_ENV === 'production' ||
@@ -83,10 +85,15 @@ if (shouldServeClient) {
 }
 
 // Central Express error handler (must have 4 parameters so Express recognizes it)
-app.use((err, _req, res, _next) => {
+app.use((err, req, res, _next) => {
   if (err?.type === 'entity.too.large') {
+    const isUploadRoute = String(req?.originalUrl || '').startsWith(
+      '/api/ai/extract-problem'
+    );
     return res.status(413).json({
-      error: 'Uploaded file is too large. Please keep images/PDFs under 10 MB.',
+      error: isUploadRoute
+        ? 'Uploaded file is too large. Please keep images/PDFs under 10 MB.'
+        : 'Request payload is too large.',
     });
   }
   console.error('[Server Error]', err);
