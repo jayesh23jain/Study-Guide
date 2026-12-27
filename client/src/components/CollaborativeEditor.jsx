@@ -2,11 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Editor from '@monaco-editor/react';
 import * as Y from 'yjs';
 import { MonacoBinding } from 'y-monaco';
+import { ensureMonacoConfigured } from '../utils/initMonaco.js';
 import {
   buildRemoteCursorCss,
   isValidClientId,
   sanitizeCursorColor,
 } from '../utils/cursorCss.js';
+
+ensureMonacoConfigured();
 
 const CURSOR_LABEL_TIMEOUT_MS = 2000;
 

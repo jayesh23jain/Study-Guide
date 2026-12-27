@@ -1,5 +1,8 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Editor from '@monaco-editor/react';
+import { ensureMonacoConfigured } from '../utils/initMonaco.js';
+
+ensureMonacoConfigured();
 
 /**
  * Thin wrapper around Monaco Editor configured for JavaScript + VS Code dark theme.
@@ -8,16 +11,18 @@ import Editor from '@monaco-editor/react';
 export default function CodeEditor({ value, onChange, highlightedLine = null }) {
   const editorRef = useRef(null);
   const decorationsRef = useRef(null);
+  const [editorMounted, setEditorMounted] = useState(false);
 
   function handleMount(editor) {
     editorRef.current = editor;
     decorationsRef.current = editor.createDecorationsCollection([]);
+    setEditorMounted(true);
   }
 
   useEffect(() => {
     const editor = editorRef.current;
     const decorations = decorationsRef.current;
-    if (!editor || !decorations) return;
+    if (!editorMounted || !editor || !decorations) return;
 
     const model = editor.getModel();
     if (!highlightedLine || !model) {
@@ -47,7 +52,7 @@ export default function CodeEditor({ value, onChange, highlightedLine = null }) 
     // Scroll strictly inside Monaco's own viewport (ScrollType.Immediate = 1)
     // so the outer page never scrolls while stepping through a dry run.
     editor.revealLineInCenterIfOutsideViewport(safeLine, 1);
-  }, [highlightedLine, value]);
+  }, [highlightedLine, value, editorMounted]);
 
   return (
     <div className="editor-mount">

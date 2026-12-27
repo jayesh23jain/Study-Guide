@@ -20,11 +20,11 @@ export const SANDBOX_CSP = [
 
 export const MAIN_APP_CSP = [
   "default-src 'self'",
-  "script-src 'self' https://cdn.jsdelivr.net blob:",
-  "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net",
-  "font-src 'self' https://cdn.jsdelivr.net data:",
+  "script-src 'self' blob:",
+  "style-src 'self' 'unsafe-inline'",
+  "font-src 'self' data:",
   "img-src 'self' data: blob:",
-  "connect-src 'self' ws: wss: https://cdn.jsdelivr.net",
+  "connect-src 'self' ws: wss:",
   "worker-src 'self' blob:",
   "frame-src 'self'",
   "object-src 'none'",

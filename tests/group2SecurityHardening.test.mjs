@@ -58,6 +58,10 @@ test('Security headers protect main app without unsafe-eval, and isolate /sandbo
       !mainCsp.includes('unsafe-eval'),
       `Main app CSP must NEVER include unsafe-eval; got: ${mainCsp}`
     );
+    assert.ok(
+      !mainCsp.includes('jsdelivr'),
+      `Main app CSP should not allow cdn.jsdelivr.net now that Monaco is self-hosted; got: ${mainCsp}`
+    );
     assert.ok(mainCsp.includes("frame-src 'self'"), 'Main CSP should allow framing /sandbox.html');
     assert.ok(mainCsp.includes("frame-ancestors 'none'"), 'Main CSP should block framing');
 

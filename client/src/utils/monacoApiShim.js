@@ -1,8 +1,8 @@
 /**
  * Lightweight shim for `monaco-editor/esm/vs/editor/editor.api.js` used by `y-monaco`.
- * `@monaco-editor/react` loads Monaco dynamically and exposes it on `window.monaco`,
- * so delegating to `window.monaco` lets `y-monaco` work natively without bundling
- * a second 15 MB copy of `monaco-editor`.
+ * `@monaco-editor/react` loads Monaco dynamically from our self-hosted `/monaco/vs`
+ * assets and exposes it on `window.monaco`, so delegating to `window.monaco` lets
+ * `y-monaco` work natively without bundling a second copy of `monaco-editor`.
  */
 
 function getMonaco() {
@@ -24,7 +24,12 @@ export class Range {
 }
 
 export class Selection {
-  constructor(selectionStartLineNumber, selectionStartColumn, positionLineNumber, positionColumn) {
+  constructor(
+    selectionStartLineNumber,
+    selectionStartColumn,
+    positionLineNumber,
+    positionColumn
+  ) {
     return new (getMonaco().Selection)(
       selectionStartLineNumber,
       selectionStartColumn,
