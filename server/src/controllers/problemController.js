@@ -1,5 +1,7 @@
 import Problem, { PARAM_TYPES } from '../models/Problem.js';
 import Attempt from '../models/Attempt.js';
+import StudyRoom from '../models/StudyRoom.js';
+import { closeAndDeleteActiveRoom } from '../realtime/studySocket.js';
 
 const ALLOWED_DIFFICULTIES = ['Easy', 'Medium', 'Hard'];
 const JS_IDENTIFIER_RE = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/;
@@ -764,10 +766,30 @@ export async function deleteProblem(req, res, next) {
       });
     }
 
+    // Close any live Study Together rooms for this problem and delete their DB records
+    const linkedRooms = await StudyRoom.find({ problem: { $in: idsToClean } })
+      .select('roomCode')
+      .lean();
+    for (const r of linkedRooms) {
+      if (r?.roomCode) {
+        closeAndDeleteActiveRoom(
+          r.roomCode,
+          'This study room was closed because the host deleted the problem.'
+        );
+      }
+    }
+    if (linkedRooms.length > 0) {
+      await StudyRoom.deleteMany({ problem: { $in: idsToClean } });
+    }
+
     await Attempt.deleteMany({ problem: { $in: idsToClean } });
     await Problem.deleteOne({ _id: existing._id });
 
-    res.json({ deleted: true, slug: existing.slug });
+    res.json({
+      deleted: true,
+      slug: existing.slug,
+      deletedRooms: linkedRooms.length,
+    });
   } catch (error) {
     next(error);
   }

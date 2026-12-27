@@ -198,7 +198,7 @@ export async function getRoomByCode(req, res, next) {
           revokedUsers: { $ne: req.user._id },
         },
         { $set: { guest: req.user._id } },
-        { new: true }
+        { returnDocument: 'after' }
       )
         .populate('problem')
         .populate('host', 'name')
@@ -277,7 +277,7 @@ export async function removeGuest(req, res, next) {
             revokedUsers: [],
           },
         },
-        { new: true }
+        { returnDocument: 'after' }
       );
     } else if (removedGuestId) {
       // Removing a guest without changing the link blocks them from rejoining that same link
@@ -287,7 +287,7 @@ export async function removeGuest(req, res, next) {
           $set: { guest: null },
           $addToSet: { revokedUsers: room.guest },
         },
-        { new: true }
+        { returnDocument: 'after' }
       );
     }
 

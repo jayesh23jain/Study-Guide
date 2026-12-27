@@ -122,7 +122,7 @@ export async function syncRoomHistoryForParticipants(roomDoc, { codeText, notepa
           hintsUsed: 0,
         },
       },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: 'after' }
     );
   }
 }
@@ -150,7 +150,7 @@ async function persistActiveRoom(roomCode) {
         lastSyncedAt: new Date(),
       },
     },
-    { new: true }
+    { returnDocument: 'after' }
   )
     .populate('host', 'name')
     .populate('guest', 'name')
@@ -503,7 +503,7 @@ export function attachStudySocket(httpServer) {
               revokedUsers: { $ne: user._id },
             },
             { $set: { guest: user._id } },
-            { new: true }
+            { returnDocument: 'after' }
           )
             .populate('problem', 'starterCode')
             .populate('host', 'name')

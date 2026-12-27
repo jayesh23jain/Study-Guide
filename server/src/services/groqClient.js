@@ -247,9 +247,11 @@ export async function callGroqChat({
       combined.includes('invalid api key') ||
       combined.includes('unauthorized')
     ) {
+      // Never return HTTP 401 for an upstream API key error so the browser
+      // never mistakes it for an expired user login session.
       throw new GroqServiceError(
         'Groq API key is invalid or unauthorized. Please check GROQ_API_KEY in server/.env.',
-        401,
+        502,
         'GROQ_AUTH_ERROR'
       );
     }

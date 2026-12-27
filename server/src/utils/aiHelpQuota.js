@@ -84,7 +84,7 @@ export async function reserveUserAiHelpQuota(
         aiHelpUsageCount: 1,
       },
     },
-    { new: true }
+    { returnDocument: 'after' }
   )
     .select('aiHelpUsageDate aiHelpUsageCount')
     .lean();
@@ -110,7 +110,7 @@ export async function reserveUserAiHelpQuota(
     {
       $inc: { aiHelpUsageCount: 1 },
     },
-    { new: true }
+    { returnDocument: 'after' }
   )
     .select('aiHelpUsageDate aiHelpUsageCount')
     .lean();

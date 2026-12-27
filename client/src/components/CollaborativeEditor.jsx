@@ -2,6 +2,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Editor from '@monaco-editor/react';
 import * as Y from 'yjs';
 import { MonacoBinding } from 'y-monaco';
+import {
+  buildRemoteCursorCss,
+  isValidClientId,
+  sanitizeCursorColor,
+} from '../utils/cursorCss.js';
 
 const CURSOR_LABEL_TIMEOUT_MS = 2000;
 
@@ -69,7 +74,7 @@ export default function CollaborativeEditor({ ydoc, awareness, onCodeChange }) {
     const nextTags = [];
 
     awareness.getStates().forEach((state, clientID) => {
-      if (clientID === ydoc.clientID) return;
+      if (clientID === ydoc.clientID || !isValidClientId(clientID)) return;
       const user = state?.user;
       if (!user) return;
 
@@ -78,7 +83,7 @@ export default function CollaborativeEditor({ ydoc, awareness, onCodeChange }) {
       if (!isVisible) return;
 
       const name = String(user.name || 'Partner').slice(0, 28);
-      const color = user.color || '#4fc1ff';
+      const color = sanitizeCursorColor(user.color);
       const headPos = getRemoteCursorPosition(state);
 
       if (!headPos) {
@@ -142,24 +147,7 @@ export default function CollaborativeEditor({ ydoc, awareness, onCodeChange }) {
     if (!awareness || !ydoc) return undefined;
 
     function rebuildStyles() {
-      const rules = [];
-      awareness.getStates().forEach((state, clientID) => {
-        if (clientID === ydoc.clientID) return;
-        const user = state?.user;
-        if (!user) return;
-        const color = user.color || '#4fc1ff';
-        rules.push(`
-          .yRemoteSelection-${clientID} {
-            background-color: ${color}2e;
-          }
-          .yRemoteSelectionHead-${clientID} {
-            border-left: 2px solid ${color};
-            height: 100%;
-            box-sizing: border-box;
-          }
-        `);
-      });
-      setCursorStyles(rules.join('\n'));
+      setCursorStyles(buildRemoteCursorCss(awareness.getStates(), ydoc.clientID));
     }
 
     function handleAwarenessUpdate({ added, updated, removed }, origin) {

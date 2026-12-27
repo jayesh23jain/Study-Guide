@@ -36,7 +36,6 @@ export async function saveAttempt(req, res, next) {
       totalTests,
       dryRunInput,
       notes,
-      hintsUsed,
       easierOfferUnlocked,
       explanationViewed,
       examplesOnly = false,
@@ -93,14 +92,12 @@ export async function saveAttempt(req, res, next) {
     }
 
     // Phase 7 rule: easierOfferUnlocked may only become true on a non-easier problem
-    // after all 3 hints have been used (sticky until Start Fresh).
-    const effectiveHintsUsed = Math.max(
-      attempt?.hintsUsed || 0,
-      typeof hintsUsed === 'number' && hintsUsed >= 0 ? hintsUsed : 0
-    );
+    // after all 3 server-verified hints have been used (sticky until Start Fresh).
+    // Never accept hintsUsed from the client — hintController.js is the sole writer.
+    const serverHintsUsed = attempt?.hintsUsed || 0;
     const shouldUnlockEasier =
       !problem.isEasierProblem &&
-      effectiveHintsUsed >= 3 &&
+      serverHintsUsed >= 3 &&
       (Boolean(attempt?.easierOfferUnlocked) || Boolean(easierOfferUnlocked));
 
     // Rule 3 (Phase 8): Save passedCode ONLY when this Submit passed all full tests
@@ -121,8 +118,7 @@ export async function saveAttempt(req, res, next) {
         dryRunInput: dryRunInput !== undefined ? dryRunInput : null,
         notes: typeof notes === 'string' ? notes : '',
         notesUpdatedAt: hasNotesText ? new Date() : null,
-        hintsUsed:
-          typeof hintsUsed === 'number' && hintsUsed >= 0 ? hintsUsed : 0,
+        hintsUsed: 0,
         easierOfferUnlocked: shouldUnlockEasier,
         explanationViewed: Boolean(explanationViewed),
         explanation: null,
@@ -144,9 +140,6 @@ export async function saveAttempt(req, res, next) {
       if (typeof notes === 'string' && notes !== attempt.notes) {
         attempt.notes = notes;
         attempt.notesUpdatedAt = new Date();
-      }
-      if (typeof hintsUsed === 'number' && hintsUsed >= 0) {
-        attempt.hintsUsed = Math.max(attempt.hintsUsed || 0, hintsUsed);
       }
       if (shouldUnlockEasier) {
         attempt.easierOfferUnlocked = true;

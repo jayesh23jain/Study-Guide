@@ -121,7 +121,7 @@ test('Groq error mapping: 429 retry time, 401 wrong key (no leak), 404 unavailab
       }
     );
 
-    // 2. 401 wrong key — clear message, never leaks key
+    // 2. Upstream 401 wrong key — maps to 502 (never 401 so user stays logged in), never leaks key
     await assert.rejects(
       () =>
         callGroqChat({
@@ -140,7 +140,7 @@ test('Groq error mapping: 429 retry time, 401 wrong key (no leak), 404 unavailab
           }),
         }),
       (err) => {
-        assert.equal(err.status, 401);
+        assert.equal(err.status, 502);
         assert.equal(err.code, 'GROQ_AUTH_ERROR');
         assert.ok(!err.message.includes('gsk_secret_should_never_leak'));
         return true;
@@ -443,14 +443,14 @@ test('Daily quota, 429/auth/model refunds, saved explanation reuse, code filteri
     assert.equal(rlBody.quota.remaining, 2, '429 must not consume daily quota');
     assert.equal(attemptDoc.hintsUsed, 1, '429 must not consume a hint level');
 
-    // 4. Wrong key (401) shows clear message and does NOT burn hint level or daily quota
+    // 4. Wrong key (upstream 401 -> 502) shows clear message and does NOT burn hint level or daily quota
     groqMode = '401';
     const authErrRes = await prevFetch(`${baseUrl}/api/hints`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify({ problemSlug: 'two-sum', level: 2, userCode: attemptDoc.code }),
     });
-    assert.equal(authErrRes.status, 401);
+    assert.equal(authErrRes.status, 502);
     const authErrBody = await authErrRes.json();
     assert.equal(authErrBody.quota.remaining, 2);
     assert.equal(attemptDoc.hintsUsed, 1);

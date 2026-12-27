@@ -98,9 +98,11 @@ function buildFriendlyGeminiError(status, payload, model) {
     combined.includes('invalid api key') ||
     combined.includes('permission_denied')
   ) {
+    // Never return HTTP 401 for an upstream Gemini key error so the browser
+    // does not treat it as an expired user login session.
     return new AiServiceError(
       'Invalid Gemini API key. Check GEMINI_API_KEY in server/.env and restart the server.',
-      401,
+      502,
       'INVALID_API_KEY'
     );
   }

@@ -54,13 +54,18 @@ export async function authFetch(url, options = {}) {
     headers,
   });
 
-  // If a request we sent WITH a token comes back 401, the login expired/invalidated.
-  // Notify AuthContext to pop up the in-place re-login modal while keeping editor state intact!
+  // Only treat HTTP 401 as an expired user login session when the server
+  // indicates a user-auth error (never on upstream AI provider key errors).
   if (response.status === 401 && token) {
     try {
       const cloned = response.clone();
       const data = await cloned.json();
-      notifySessionExpired(data?.error);
+      const code = String(data?.code || '');
+      const isUpstreamAiError =
+        code === 'GROQ_AUTH_ERROR' || code === 'INVALID_API_KEY';
+      if (!isUpstreamAiError) {
+        notifySessionExpired(data?.error);
+      }
     } catch {
       notifySessionExpired();
     }

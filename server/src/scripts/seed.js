@@ -28,7 +28,7 @@ async function seedSamples() {
       const doc = await Problem.findOneAndUpdate(
         { slug: easier.slug },
         { $set: { ...easier, easierProblem: null } },
-        { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
+        { upsert: true, returnDocument: 'after', runValidators: true, setDefaultsOnInsert: true }
       );
       easierIdBySlug.set(doc.slug, doc._id);
     }
@@ -41,7 +41,7 @@ async function seedSamples() {
       await Problem.findOneAndUpdate(
         { slug: problemData.slug },
         { $set: { ...problemData, easierProblem: easierId } },
-        { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
+        { upsert: true, returnDocument: 'after', runValidators: true, setDefaultsOnInsert: true }
       );
     }
 

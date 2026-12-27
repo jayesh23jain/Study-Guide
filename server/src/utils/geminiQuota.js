@@ -86,7 +86,7 @@ export async function reserveGeminiQuota(
   let userDoc = await UserModel.findOneAndUpdate(
     { _id: userId, geminiUsageDate: { $ne: today } },
     { $set: { geminiUsageDate: today, geminiUsageCount: 1 } },
-    { new: true }
+    { returnDocument: 'after' }
   )
     .select('geminiUsageDate geminiUsageCount')
     .lean();
@@ -95,7 +95,7 @@ export async function reserveGeminiQuota(
     userDoc = await UserModel.findOneAndUpdate(
       { _id: userId, geminiUsageDate: today, geminiUsageCount: { $lt: userLimit } },
       { $inc: { geminiUsageCount: 1 } },
-      { new: true }
+      { returnDocument: 'after' }
     )
       .select('geminiUsageDate geminiUsageCount')
       .lean();
@@ -132,7 +132,7 @@ export async function reserveGeminiQuota(
   const appDoc = await AppUsageModel.findOneAndUpdate(
     { key: APP_GEMINI_KEY, date: today, count: { $lt: appLimit } },
     { $inc: { count: 1 } },
-    { new: true }
+    { returnDocument: 'after' }
   )
     .select('count')
     .lean();
