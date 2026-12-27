@@ -246,7 +246,7 @@ test('ensureMissingSamplesSeeded inserts ONLY missing samples and never modifies
   assert.equal(res2.insertedMain, 0);
 });
 
-test('render.yaml keeps all secrets sync:false and sets required Groq & Gemini defaults', () => {
+test('render.yaml keeps all secrets sync:false, sets required Groq & Gemini defaults, and build installs client devDeps under NODE_ENV=production', () => {
   const yaml = fs.readFileSync(
     new URL('../render.yaml', import.meta.url),
     'utf8'
@@ -265,9 +265,17 @@ test('render.yaml keeps all secrets sync:false and sets required Groq & Gemini d
   assert.ok(yaml.includes('GEMINI_TOTAL_DAILY_LIMIT'));
   assert.ok(yaml.includes('AI_HELP_DAILY_LIMIT'));
   assert.ok(!/ollama/i.test(yaml));
+
+  const rootPkg = JSON.parse(
+    fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')
+  );
+  assert.ok(
+    rootPkg.scripts.build.includes('--prefix client install --include=dev'),
+    'Root build script must pass --include=dev for client so Vite installs under NODE_ENV=production'
+  );
 });
 
-test('Production app.js serves built client/dist SPA while keeping /api/* 404s as JSON', async () => {
+test('Production app.js serves built client/dist SPA and /sandbox.html with strict CSP while keeping /api/* 404s as JSON', async () => {
   const http = await import('node:http');
   const prevServe = process.env.SERVE_CLIENT_DIST;
   process.env.SERVE_CLIENT_DIST = 'true';
@@ -282,8 +290,19 @@ test('Production app.js serves built client/dist SPA while keeping /api/* 404s a
     try {
       const spaRes = await fetch(`http://127.0.0.1:${port}/problems/two-sum`);
       assert.equal(spaRes.status, 200);
+      assert.equal(spaRes.headers.get('x-frame-options'), 'DENY');
+      const spaCsp = spaRes.headers.get('content-security-policy') || '';
+      assert.ok(!spaCsp.includes('unsafe-eval'));
       const html = await spaRes.text();
       assert.ok(html.includes('<!doctype html>') || html.includes('<div id="root">'));
+
+      const sbRes = await fetch(`http://127.0.0.1:${port}/sandbox.html`);
+      assert.equal(sbRes.status, 200);
+      assert.equal(sbRes.headers.get('x-frame-options'), 'SAMEORIGIN');
+      const sbCsp = sbRes.headers.get('content-security-policy') || '';
+      assert.ok(sbCsp.includes("connect-src 'none'"));
+      const sbHtml = await sbRes.text();
+      assert.ok(sbHtml.includes('sandbox:ready'));
 
       const api404 = await fetch(`http://127.0.0.1:${port}/api/does-not-exist`);
       assert.equal(api404.status, 404);

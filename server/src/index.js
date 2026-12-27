@@ -1,5 +1,12 @@
-// Load variables from server/.env into process.env before importing app/db config
-import 'dotenv/config';
+// Load variables from server/.env (if present) without overriding host env vars (e.g. Render)
+import path from 'path';
+import { fileURLToPath } from 'url';
+import dotenv from 'dotenv';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+dotenv.config({ path: path.resolve(__dirname, '../.env') });
+
 import http from 'http';
 import app from './app.js';
 import { connectDB } from './config/db.js';
