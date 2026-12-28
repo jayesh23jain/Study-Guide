@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Java Air-Gapped Execution Sandbox</title>
+  </head>
+  <body>
+    <script>
+      /**
+       * Completely air-gapped opaque-origin execution iframe for TeaVM-compiled Java WASM:
+       * - sandbox="allow-scripts" (NO allow-same-origin -> null origin, zero storage/cookies/JWT)
+       * - CSP: connect-src 'none' (ZERO network access!)
+       * - Spawns a fresh locked-down Blob Worker per test case, strips network/storage/messaging APIs,
+       *   loads the compiled app.wasm with `noAutoImports: true` (ONLY teavmConsole stdout/stderr),
+       *   passes [marker, inputPayload] to Main.main(args), and enforces a strict 3s per-test timeout
+       *   via worker.terminate().
+       */
+      (function () {
+        'use strict';
+        const activeWorkers = new Map();
+
+        const EXEC_WORKER_SOURCE = `
+          'use strict';
+
+          let initialized = false;
+          self.onmessage = async function (event) {
+            if (initialized) return;
+            initialized = true;
+
+            const realPostMessage = self.postMessage.bind(self);
+            const { runId, wasmBytes, runtimeJsText = '', mainArgs = [] } = event.data || {};
+
+            // Lock down network, storage, messaging, and worker APIs on self & prototype chain
+            const blocked = [
+              'postMessage', 'onmessage', 'onmessageerror', 'close', 'importScripts',
+              'fetch', 'XMLHttpRequest', 'WebSocket', 'EventSource',
+              'BroadcastChannel', 'MessageChannel', 'MessagePort',
+              'Worker', 'SharedWorker', 'indexedDB', 'caches',
+              'localStorage', 'sessionStorage', 'openDatabase',
+              'addEventListener', 'removeEventListener', 'dispatchEvent'
+            ];
+            let cur = self;
+            while (cur && cur !== Object.prototype) {
+              for (const name of blocked) {
+                try {
+                  Object.defineProperty(cur, name, {
+                    value: undefined, writable: false, configurable: false, enumerable: false
+                  });
+                } catch (_) {}
+              }
+              try { cur = Object.getPrototypeOf(cur); } catch (_) { break; }
+            }
+
+            const stdoutChunks = [];
+            const stderrChunks = [];
+            const MAX_CHARS = 16 * 1024 * 1024;
+            let totalChars = 0;
+
+            const startedAt = performance.now();
+            try {
+              const text = String(runtimeJsText || '');
+              const idx = text.lastIndexOf('export');
+              const rtBody =
+                idx >= 0
+                  ? text.slice(0, idx) + 'return { load: s, defaults: y, wrapImport: t };'
+                  : text;
+              const rtMod = new Function(rtBody)();
+
+              const app = await rtMod.load(wasmBytes, {
+                noAutoImports: true,
+                installImports(imports) {
+                  imports.teavmConsole = {
+                    putcharStdout(ch) {
+                      if (totalChars >= MAX_CHARS) return;
+                      totalChars += 1;
+                      stdoutChunks.push(String.fromCharCode(ch));
+                    },
+                    putcharStderr(ch) {
+                      if (totalChars >= MAX_CHARS) return;
+                      totalChars += 1;
+                      stderrChunks.push(String.fromCharCode(ch));
+                    }
+                  };
+                }
+              });
+
+              app.exports.main(Array.isArray(mainArgs) ? mainArgs : []);
+
+              realPostMessage({
+                runId,
+                status: 'ok',
+                exitCode: 0,
+                errorName: '',
+                error: '',
+                stdout: stdoutChunks.join(''),
+                stderr: stderrChunks.join(''),
+                runtimeMs: Math.round((performance.now() - startedAt) * 100) / 100
+              });
+            } catch (err) {
+              const stderrText = stderrChunks.join('').trim();
+              realPostMessage({
+                runId,
+                status: 'error',
+                exitCode: 1,
+                errorName: (err && err.name) || 'RuntimeError',
+                error: stderrText || (err && err.message) || String(err),
+                stdout: stdoutChunks.join(''),
+                stderr: stderrText,
+                runtimeMs: Math.round((performance.now() - startedAt) * 100) / 100
+              });
+            }
+          };
+        `;
+
+        window.addEventListener('message', (event) => {
+          if (event.source !== window.parent) return;
+          const data = event.data || {};
+          if (data.type !== 'java-exec:run') return;
+
+          const runId = data.runId;
+          const timeoutMs = Number(data.timeoutMs || 3000);
+          const blob = new Blob([EXEC_WORKER_SOURCE], {
+            type: 'application/javascript',
+          });
+          const url = URL.createObjectURL(blob);
+          const worker = new Worker(url);
+          URL.revokeObjectURL(url);
+
+          const timer = setTimeout(() => {
+            if (!activeWorkers.has(runId)) return;
+            activeWorkers.delete(runId);
+            worker.terminate();
+            window.parent.postMessage(
+              {
+                type: 'java-exec:result',
+                runId,
+                result: {
+                  status: 'timeout',
+                  errorName: 'TimeLimitExceeded',
+                  error:
+                    'Time Limit Exceeded (' +
+                    timeoutMs / 1000 +
+                    's) — your Java solution was too slow or entered an infinite loop.',
+                  stdout: '',
+                  stderr: '',
+                  runtimeMs: timeoutMs,
+                },
+              },
+              '*'
+            );
+          }, timeoutMs);
+
+          activeWorkers.set(runId, { worker, timer });
+
+          worker.onmessage = (ev) => {
+            const entry = activeWorkers.get(runId);
+            if (!entry) return;
+            activeWorkers.delete(runId);
+            clearTimeout(entry.timer);
+            worker.terminate();
+            window.parent.postMessage(
+              { type: 'java-exec:result', runId, result: ev.data },
+              '*'
+            );
+          };
+
+          worker.onerror = (ev) => {
+            const entry = activeWorkers.get(runId);
+            if (!entry) return;
+            activeWorkers.delete(runId);
+            clearTimeout(entry.timer);
+            worker.terminate();
+            window.parent.postMessage(
+              {
+                type: 'java-exec:result',
+                runId,
+                result: {
+                  status: 'error',
+                  errorName: 'WorkerError',
+                  error: ev.message || 'Java execution worker failed.',
+                  stdout: '',
+                  stderr: '',
+                  runtimeMs: 0,
+                },
+              },
+              '*'
+            );
+          };
+
+          const bytes = new Uint8Array(data.wasmBytes);
+          worker.postMessage(
+            {
+              runId,
+              wasmBytes: bytes,
+              runtimeJsText: data.runtimeJsText || '',
+              mainArgs: Array.isArray(data.mainArgs) ? data.mainArgs : [],
+            },
+            [bytes.buffer]
+          );
+        });
+
+        window.parent.postMessage({ type: 'java-exec:ready' }, '*');
+      })();
+    </script>
+  </body>
+</html>

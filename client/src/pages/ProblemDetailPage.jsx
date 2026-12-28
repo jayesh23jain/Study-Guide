@@ -45,6 +45,25 @@ import {
   runSeedTestInWorker,
 } from '../utils/runInWorker.js';
 import { runDryRunInWorker } from '../utils/runDryRunInWorker.js';
+import {
+  compileCppSolution,
+  ensureCppCompilerReady,
+  isCppCompilerReady,
+  runCompiledCppTest,
+} from '../utils/cppRunner.js';
+import {
+  compileJavaSolution,
+  ensureJavaCompilerReady,
+  isJavaCompilerReady,
+  runCompiledJavaTest,
+} from '../utils/javaRunner.js';
+import {
+  SUPPORTED_LANGUAGES,
+  getFileNameForLanguage,
+  getLanguageMeta,
+  getStarterCodeForLanguage,
+  normalizeLanguage,
+} from '../utils/languages.js';
 import { areOutputsEqual } from '../utils/compareOutputs.js';
 import {
   runLocalTierUpgrade,
@@ -106,7 +125,11 @@ export default function ProblemDetailPage() {
   const loadedKeyRef = useRef('');
 
   const [problem, setProblem] = useState(null);
+  const [language, setLanguage] = useState('javascript');
   const [code, setCode] = useState('');
+  const codeByLangRef = useRef({});
+  const [compilerStatus, setCompilerStatus] = useState(null); // { phase, percent, message, fromCache }
+  const [runningMessage, setRunningMessage] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [deleting, setDeleting] = useState(false);
@@ -214,10 +237,11 @@ export default function ProblemDetailPage() {
     setCode((currentCode) => {
       const untouched =
         !currentCode.trim() || currentCode === lastStarterRef.current;
-      lastStarterRef.current = updated.starterCode || '';
-      return untouched ? updated.starterCode || '' : currentCode;
+      const nextStarter = getStarterCodeForLanguage(updated, language);
+      lastStarterRef.current = nextStarter;
+      return untouched ? nextStarter : currentCode;
     });
-  }, []);
+  }, [language]);
 
   /**
    * Executes Stage 1 -> Stage 2 -> Stage 3 (or resumes from a specific stage on Retry).
@@ -394,6 +418,7 @@ export default function ProblemDetailPage() {
       examplesOnly = false,
       easierOfferUnlocked: unlockEasier = false,
       codeValue = code,
+      languageValue = language,
       rawInputsValue = rawInputs,
       freeformValue = freeformArgsText,
       showSavedToast = false,
@@ -413,6 +438,7 @@ export default function ProblemDetailPage() {
           problemSlug: problem.slug,
           attemptId: activeAttemptIdRef.current || undefined,
           revisionKey: activeRevisionKeyRef.current || undefined,
+          language: languageValue,
           code: codeValue,
           status: status || undefined,
           passedTests,
@@ -498,7 +524,7 @@ export default function ProblemDetailPage() {
         setSavingAttempt(false);
       }
     },
-    [user, problem, code, rawInputs, freeformArgsText]
+    [user, problem, code, language, rawInputs, freeformArgsText]
   );
 
   // Sync only "What I learned" notes to the active attempt without touching code/status
@@ -634,8 +660,10 @@ export default function ProblemDetailPage() {
     if (!problem) return;
 
     const resetInputs = buildInitialParamInputs(problem);
-    setCode(problem.starterCode || '');
-    lastStarterRef.current = problem.starterCode || '';
+    const freshStarter = getStarterCodeForLanguage(problem, language);
+    codeByLangRef.current = { [language]: freshStarter };
+    setCode(freshStarter);
+    lastStarterRef.current = freshStarter;
     setRawInputs(resetInputs);
     setFreeformArgsText('');
     setRunResult(null);
@@ -686,7 +714,11 @@ export default function ProblemDetailPage() {
       const res = await authFetch('/api/attempts/start-fresh', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ problemSlug: problem.slug }),
+        body: JSON.stringify({
+          problemSlug: problem.slug,
+          language,
+          starterCode: freshStarter,
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.attempt) {
@@ -883,12 +915,13 @@ export default function ProblemDetailPage() {
         const loaded = problemRes.data.problem;
         problemSlugRef.current = loaded.slug;
         setProblem(loaded);
-        lastStarterRef.current = loaded.starterCode || '';
+        let initialLanguage = 'javascript';
         let initialCode = loaded.starterCode || '';
         let initialInputs = buildInitialParamInputs(loaded);
         let initialFreeform = '';
         let serverNotes = '';
         let serverNotesUpdatedAt = null;
+        codeByLangRef.current = {};
 
         if (user && qData?.quota) {
           setAiHelpQuota(qData.quota);
@@ -964,6 +997,7 @@ export default function ProblemDetailPage() {
           activeAttemptIdRef.current = found._id;
           setActiveAttempt(found);
           setRestoredFromHistory(Boolean(attemptIdFromQuery));
+          initialLanguage = normalizeLanguage(found.language);
           setHints(Array.isArray(found.hints) ? found.hints : []);
           setHintsUsed(Number(found.hintsUsed) || 0);
           setEasierOfferUnlocked(
@@ -980,6 +1014,8 @@ export default function ProblemDetailPage() {
 
           if (typeof found.code === 'string' && found.code.trim()) {
             initialCode = found.code;
+          } else {
+            initialCode = getStarterCodeForLanguage(loaded, initialLanguage);
           }
           if (found.dryRunInput && typeof found.dryRunInput === 'object') {
             if (
@@ -999,9 +1035,21 @@ export default function ProblemDetailPage() {
 
         if (isStaleLoad()) return;
         loadedKeyRef.current = currentKey;
+        lastStarterRef.current = getStarterCodeForLanguage(loaded, initialLanguage);
+        codeByLangRef.current = { [initialLanguage]: initialCode };
+        setLanguage(initialLanguage);
         setCode(initialCode);
         setRawInputs(initialInputs);
         setFreeformArgsText(initialFreeform);
+        if (initialLanguage === 'cpp' && !isCppCompilerReady()) {
+          ensureCppCompilerReady({
+            onProgress: (info) => setCompilerStatus(info),
+          }).catch(() => {});
+        } else if (initialLanguage === 'java' && !isJavaCompilerReady()) {
+          ensureJavaCompilerReady({
+            onProgress: (info) => setCompilerStatus(info),
+          }).catch(() => {});
+        }
 
         // Resolve user-ID-scoped local draft vs server notes by timestamp
         if (user) {
@@ -1178,6 +1226,7 @@ export default function ProblemDetailPage() {
 
   function handleCodeChange(nextCode) {
     setCode(nextCode);
+    codeByLangRef.current[language] = nextCode;
     if (user && problem?.slug && activeRevisionKeyRef.current) {
       saveRevisionCodeDraft(
         {
@@ -1193,6 +1242,54 @@ export default function ProblemDetailPage() {
       setDryRunData(null);
       setDryRunPhase('idle');
       setDryRunStepIndex(0);
+    }
+  }
+
+  function handleLanguageChange(nextLangRaw) {
+    const nextLang = normalizeLanguage(nextLangRaw);
+    if (nextLang === language || !problem) return;
+
+    // Preserve current language's code in memory so switching never discards edits
+    codeByLangRef.current[language] = code;
+    const savedForNext = codeByLangRef.current[nextLang];
+    const nextStarter = getStarterCodeForLanguage(problem, nextLang);
+    const nextCode =
+      typeof savedForNext === 'string' && savedForNext.trim()
+        ? savedForNext
+        : nextStarter;
+
+    lastStarterRef.current = nextStarter;
+    setLanguage(nextLang);
+    setCode(nextCode);
+    setRunResult(null);
+    setSubmitResult(null);
+    setDryRunData(null);
+    setDryRunPhase('idle');
+    setDryRunMode(false);
+
+    // Lazy-load the C++ or Java compiler ONLY when that language is chosen, with live progress
+    if (nextLang === 'cpp') {
+      ensureCppCompilerReady({
+        onProgress: (info) => setCompilerStatus(info),
+      }).catch((err) => {
+        setCompilerStatus({
+          phase: 'error',
+          percent: 0,
+          message: err.message || 'Failed to load C++ compiler.',
+        });
+      });
+    } else if (nextLang === 'java') {
+      ensureJavaCompilerReady({
+        onProgress: (info) => setCompilerStatus(info),
+      }).catch((err) => {
+        setCompilerStatus({
+          phase: 'error',
+          percent: 0,
+          message: err.message || 'Failed to load Java compiler.',
+        });
+      });
+    } else {
+      setCompilerStatus(null);
     }
   }
 
@@ -1354,7 +1451,7 @@ export default function ProblemDetailPage() {
    * Babel in a Web Worker, instruments user code, and traces up to 500 steps.
    */
   async function handleDryRun() {
-    if (!problem || runDisabled) return;
+    if (!problem || runDisabled || language !== 'javascript') return;
 
     if (hasInputError) {
       setDryRunMode(false);
@@ -1486,9 +1583,190 @@ export default function ProblemDetailPage() {
         : '(no arguments)';
 
     setRunning(true);
+    setRunningMessage('');
     setActiveMode('run');
     setBottomTab('result');
     setMobilePane('results');
+
+    // ---------- Compiled language Run (C++23 / Java TeaVM: compile once, 3s air-gapped worker) ----------
+    if (language === 'cpp' || language === 'java') {
+      const isJava = language === 'java';
+      const langShort = isJava ? 'Java' : 'C++';
+      const compileLabel = isJava ? 'Compiling Java (TeaVM)...' : 'Compiling C++ (gnu++23)...';
+
+      if (!hasTypedParams || !problem.functionName) {
+        setRunResult({
+          status: 'error',
+          errorName: 'ConfigurationError',
+          error: `${langShort} requires typed parameters and a function signature. Edit this problem or wait for Stage 1 to finish.`,
+          logs: [],
+          runtimeMs: 0,
+          inputDisplay,
+          hasExpected: false,
+        });
+        setRunning(false);
+        return;
+      }
+
+      // Compute expected output (prefer instant example match first, then JS referenceSolution)
+      // so we know whether expected exceeds 32-bit int before compiling
+      let hasExpected = false;
+      let expectedVal = undefined;
+      let referenceError = '';
+
+      if (inputObj && (problem.examples || []).length > 0) {
+        const matchedExample = problem.examples.find((ex) =>
+          areOutputsEqual(ex.input, inputObj, false)
+        );
+        if (matchedExample && matchedExample.expected !== undefined) {
+          hasExpected = true;
+          expectedVal = matchedExample.expected;
+        }
+      }
+
+      if (!hasExpected && problem.referenceSolution) {
+        setRunningMessage('Computing expected output...');
+        const refExec = await runCodeInWorker({
+          code: problem.referenceSolution,
+          functionName: problem.functionName,
+          args,
+          params: problem.params || [],
+          returnType: problem.returnType || '',
+        });
+        if (refExec.status === 'ok') {
+          hasExpected = true;
+          expectedVal = refExec.result;
+        } else {
+          referenceError = refExec.error || 'Reference solution failed.';
+        }
+      }
+
+      const extraCases = inputObj
+        ? [{ input: inputObj, ...(hasExpected ? { expected: expectedVal } : {}) }]
+        : [];
+
+      const compiled = isJava
+        ? await compileJavaSolution({
+            code,
+            problem,
+            extraCases,
+            onProgress: (info) => {
+              setCompilerStatus(info);
+              setRunningMessage(info.message || compileLabel);
+            },
+          })
+        : await compileCppSolution({
+            code,
+            problem,
+            extraCases,
+            onProgress: (info) => {
+              setCompilerStatus(info);
+              setRunningMessage(info.message || compileLabel);
+            },
+          });
+
+      if (!compiled.ok) {
+        setLastFailedTest({
+          label: `Custom Run (${langShort} Compile)`,
+          status: 'compile_error',
+          inputDisplay,
+          error: compiled.error,
+        });
+        setRunResult({
+          status: 'error',
+          errorName: compiled.timedOut ? 'CompileTimeout' : 'CompileError',
+          error: compiled.error,
+          logs: [],
+          runtimeMs: 0,
+          compileMs: compiled.compileMs,
+          inputDisplay,
+          hasExpected: false,
+        });
+        setRunning(false);
+        setRunningMessage('');
+        return;
+      }
+
+      setRunningMessage(`Running compiled ${langShort} in sandbox (3s timeout)...`);
+      const compiledExec = isJava
+        ? await runCompiledJavaTest({
+            wasmBytes: compiled.wasmBytes,
+            runtimeJsText: compiled.runtimeJsText,
+            params: problem.params || [],
+            args,
+            expected: hasExpected ? expectedVal : undefined,
+            hasExpected,
+          })
+        : await runCompiledCppTest({
+            wasmBytes: compiled.wasmBytes,
+            params: problem.params || [],
+            args,
+            expected: hasExpected ? expectedVal : undefined,
+          });
+
+      if (compiledExec.status !== 'ok') {
+        setLastFailedTest({
+          label: 'Custom Run',
+          status: compiledExec.status,
+          inputDisplay,
+          error: compiledExec.error,
+        });
+        setRunResult({
+          ...compiledExec,
+          compileMs: compiled.compileMs,
+          inputDisplay,
+          hasExpected: false,
+        });
+        setRunning(false);
+        setRunningMessage('');
+        return;
+      }
+
+      if (hasExpected) {
+        const passed = areOutputsEqual(
+          compiledExec.result,
+          expectedVal,
+          problem.anyOrder
+        );
+        if (!passed) {
+          setLastFailedTest({
+            label: 'Custom Run',
+            status: 'wrong_answer',
+            inputDisplay,
+            expected: expectedVal,
+            actual: compiledExec.result,
+          });
+        } else {
+          setLastFailedTest(null);
+        }
+        setRunResult({
+          status: 'ok',
+          actual: compiledExec.result,
+          expected: expectedVal,
+          hasExpected: true,
+          passed,
+          logs: compiledExec.logs,
+          runtimeMs: compiledExec.runtimeMs,
+          compileMs: compiled.compileMs,
+          inputDisplay,
+        });
+      } else {
+        setRunResult({
+          status: 'ok',
+          actual: compiledExec.result,
+          hasExpected: false,
+          referenceError,
+          logs: compiledExec.logs,
+          runtimeMs: compiledExec.runtimeMs,
+          compileMs: compiled.compileMs,
+          inputDisplay,
+        });
+      }
+
+      setRunning(false);
+      setRunningMessage('');
+      return;
+    }
 
     const userExec = await runCodeInWorker({
       code,
@@ -1625,155 +1903,408 @@ export default function ProblemDetailPage() {
     }
 
     setRunning(true);
+    setRunningMessage('');
     const submittedCode = code;
+    const submittedLanguage = language;
     const cases = [];
+    let submitCompileMs = undefined;
 
-    // 1. Stored small/example tests
-    for (let i = 0; i < storedTests.length; i++) {
-      const test = storedTests[i];
-      const args = (problem.params || []).map((p) => test.input?.[p.name]);
-      const inputSizeEstimate = estimateArgsSize(args);
-      const inputDisplay = formatTruncatedInput(test.input, problem.params);
-      const sizeSummary =
-        test.sizeSummary || describeInputSize(test.input, problem.params);
-      const label =
-        test.label || (test.isExample ? `Example ${i + 1}` : `Case ${i + 1}`);
+    // ---------- Compiled language Submit (C++23 / Java TeaVM): compile ONCE, run ALL tests (3s/test) ----------
+    if (submittedLanguage === 'cpp' || submittedLanguage === 'java') {
+      const isJava = submittedLanguage === 'java';
+      const langShort = isJava ? 'Java' : 'C++';
+      const compileLabel = isJava
+        ? 'Compiling Java (TeaVM)...'
+        : 'Compiling C++ (gnu++23)...';
 
-      const exec = await runCodeInWorker({
-        code: submittedCode,
-        functionName: problem.functionName,
-        args,
-        params: problem.params || [],
-        returnType: problem.returnType || '',
-      });
+      // 1. Pre-generate seed inputs + expected values via JS referenceSolution in /sandbox.html
+      const preparedSeeds = [];
+      const extraCasesForWidths = [];
 
-      if (exec.status !== 'ok') {
-        cases.push({
-          label,
-          sizeSummary,
-          isLargeSeed: false,
-          args,
-          inputSizeEstimate,
-          status: exec.status,
-          passed: false,
-          error: exec.error,
-          errorName: exec.errorName,
-          logs: exec.logs,
-          runtimeMs: exec.runtimeMs,
-          expected: test.expected,
-          inputDisplay,
-        });
-      } else {
-        const passed = areOutputsEqual(
-          exec.result,
-          test.expected,
-          problem.anyOrder
+      if (seedTests.length > 0) {
+        setRunningMessage(
+          `Preparing ${seedTests.length} large seed test(s) via reference solution...`
         );
-        cases.push({
-          label,
-          sizeSummary,
-          isLargeSeed: false,
-          args,
-          inputSizeEstimate,
-          status: 'ok',
-          passed,
-          actual: exec.result,
-          expected: test.expected,
-          logs: exec.logs,
-          runtimeMs: exec.runtimeMs,
-          inputDisplay,
-        });
       }
-    }
-
-    // 2. Large seed-based tests (regenerated inside Web Worker — never stored in MongoDB)
-    for (const seedTest of seedTests) {
-      // Worker 1: compute expected output from referenceSolution (never brute force)
-      const refExec = await runSeedTestInWorker({
-        code: problem.referenceSolution,
-        functionName: problem.functionName,
-        seedTest,
-        inputGenerator: problem.inputGenerator,
-        params: problem.params,
-        returnType: problem.returnType || '',
-        constraints: problem.constraints,
-        statement: problem.statement || '',
-      });
-
-      if (refExec.status !== 'ok') {
-        cases.push({
-          label: seedTest.label,
-          sizeSummary: refExec.sizeSummary || seedTest.sizeSummary,
-          isLargeSeed: true,
+      for (const seedTest of seedTests) {
+        const refExec = await runSeedTestInWorker({
+          code: problem.referenceSolution,
+          functionName: problem.functionName,
           seedTest,
-          inputSizeEstimate: Number(seedTest.sizeHint || 0),
-          status: 'error',
-          passed: false,
-          errorName: 'TestGenerationError',
-          error: `Could not run reference solution for ${seedTest.label}: ${refExec.error}`,
-          logs: [],
-          runtimeMs: refExec.runtimeMs || 0,
-          inputDisplay: refExec.inputDisplay || `Seed #${seedTest.seed}`,
+          inputGenerator: problem.inputGenerator,
+          params: problem.params,
+          returnType: problem.returnType || '',
+          constraints: problem.constraints,
+          statement: problem.statement || '',
+          returnSeedArgs: true,
         });
-        continue;
+        preparedSeeds.push({ seedTest, refExec });
+        if (refExec.status === 'ok' && Array.isArray(refExec.traceArgs)) {
+          const inputMap = Object.fromEntries(
+            (problem.params || []).map((p, idx) => [p.name, refExec.traceArgs[idx]])
+          );
+          extraCasesForWidths.push({
+            input: inputMap,
+            expected: refExec.result,
+          });
+        }
       }
 
-      // Worker 2: run user code on the exact same seeded input with a strict 3s timeout
-      const userExec = await runSeedTestInWorker({
-        code: submittedCode,
-        functionName: problem.functionName,
-        seedTest,
-        inputGenerator: problem.inputGenerator,
-        params: problem.params,
-        returnType: problem.returnType || '',
-        constraints: problem.constraints,
-        statement: problem.statement || '',
-        returnTraceArgs: true,
-      });
+      // 2. Compile ONCE
+      const compiled = isJava
+        ? await compileJavaSolution({
+            code: submittedCode,
+            problem,
+            extraCases: extraCasesForWidths,
+            onProgress: (info) => {
+              setCompilerStatus(info);
+              setRunningMessage(info.message || compileLabel);
+            },
+          })
+        : await compileCppSolution({
+            code: submittedCode,
+            problem,
+            extraCases: extraCasesForWidths,
+            onProgress: (info) => {
+              setCompilerStatus(info);
+              setRunningMessage(info.message || compileLabel);
+            },
+          });
 
-      const sizeSummary =
-        userExec.sizeSummary || refExec.sizeSummary || seedTest.sizeSummary;
-      const inputDisplay =
-        userExec.inputDisplay || refExec.inputDisplay || `Seed #${seedTest.seed}`;
-
-      if (userExec.status !== 'ok') {
-        cases.push({
-          label: seedTest.label,
-          sizeSummary,
-          isLargeSeed: true,
-          seedTest,
-          args: Array.isArray(userExec.traceArgs) ? userExec.traceArgs : null,
-          inputSizeEstimate: Number(seedTest.sizeHint || 0),
-          status: userExec.status,
-          passed: false,
-          error: userExec.error,
-          errorName: userExec.errorName,
-          logs: userExec.logs,
-          runtimeMs: userExec.runtimeMs,
-          expected: refExec.result,
-          inputDisplay,
+      if (!compiled.ok) {
+        setLastFailedTest({
+          label: `${langShort} Compile`,
+          status: 'compile_error',
+          error: compiled.error,
         });
-      } else {
-        const passed = areOutputsEqual(
-          userExec.result,
-          refExec.result,
-          problem.anyOrder
+        setSubmitResult({
+          noTests: false,
+          submittedCode,
+          compileError: compiled.error,
+          compileMs: compiled.compileMs,
+          passedCount: 0,
+          totalCount: storedTests.length + seedTests.length,
+          allPassed: false,
+          cases: [],
+        });
+        setRunning(false);
+        setRunningMessage('');
+        if (user) {
+          persistAttempt({
+            status: 'failed',
+            passedTests: 0,
+            totalTests: storedTests.length + seedTests.length,
+            languageValue: submittedLanguage,
+            codeValue: submittedCode,
+          });
+        }
+        return;
+      }
+
+      submitCompileMs = compiled.compileMs;
+      const totalToRun = storedTests.length + preparedSeeds.length;
+      let doneCount = 0;
+
+      // 3. Run all stored tests against the single compiled .wasm (3s per test)
+      for (let i = 0; i < storedTests.length; i++) {
+        doneCount += 1;
+        const test = storedTests[i];
+        const args = (problem.params || []).map((p) => test.input?.[p.name]);
+        const inputSizeEstimate = estimateArgsSize(args);
+        const inputDisplay = formatTruncatedInput(test.input, problem.params);
+        const sizeSummary =
+          test.sizeSummary || describeInputSize(test.input, problem.params);
+        const label =
+          test.label || (test.isExample ? `Example ${i + 1}` : `Case ${i + 1}`);
+
+        setRunningMessage(
+          `Running ${langShort} test ${doneCount} / ${totalToRun} (${label})...`
         );
-        cases.push({
-          label: seedTest.label,
-          sizeSummary,
-          isLargeSeed: true,
-          seedTest,
-          args: Array.isArray(userExec.traceArgs) ? userExec.traceArgs : null,
-          inputSizeEstimate: Number(seedTest.sizeHint || 0),
-          status: 'ok',
-          passed,
-          actual: userExec.result,
-          expected: refExec.result,
-          logs: userExec.logs,
-          runtimeMs: userExec.runtimeMs,
-          inputDisplay,
+        const exec = isJava
+          ? await runCompiledJavaTest({
+              wasmBytes: compiled.wasmBytes,
+              runtimeJsText: compiled.runtimeJsText,
+              params: problem.params || [],
+              args,
+              expected: test.expected,
+              hasExpected: true,
+            })
+          : await runCompiledCppTest({
+              wasmBytes: compiled.wasmBytes,
+              params: problem.params || [],
+              args,
+              expected: test.expected,
+            });
+
+        if (exec.status !== 'ok') {
+          cases.push({
+            label,
+            sizeSummary,
+            isLargeSeed: false,
+            args,
+            inputSizeEstimate,
+            status: exec.status,
+            passed: false,
+            error: exec.error,
+            errorName: exec.errorName,
+            logs: exec.logs,
+            runtimeMs: exec.runtimeMs,
+            expected: test.expected,
+            inputDisplay,
+          });
+        } else {
+          const passed = areOutputsEqual(
+            exec.result,
+            test.expected,
+            problem.anyOrder
+          );
+          cases.push({
+            label,
+            sizeSummary,
+            isLargeSeed: false,
+            args,
+            inputSizeEstimate,
+            status: 'ok',
+            passed,
+            actual: exec.result,
+            expected: test.expected,
+            logs: exec.logs,
+            runtimeMs: exec.runtimeMs,
+            inputDisplay,
+          });
+        }
+      }
+
+      // 4. Run all prepared large seed tests against the same compiled .wasm (3s per test)
+      for (const { seedTest, refExec } of preparedSeeds) {
+        doneCount += 1;
+        if (refExec.status !== 'ok' || !Array.isArray(refExec.traceArgs)) {
+          cases.push({
+            label: seedTest.label,
+            sizeSummary: refExec.sizeSummary || seedTest.sizeSummary,
+            isLargeSeed: true,
+            seedTest,
+            inputSizeEstimate: Number(seedTest.sizeHint || 0),
+            status: 'error',
+            passed: false,
+            errorName: 'TestGenerationError',
+            error: `Could not generate seed test ${seedTest.label}: ${refExec.error || 'missing seed args'}`,
+            logs: [],
+            runtimeMs: refExec.runtimeMs || 0,
+            inputDisplay: refExec.inputDisplay || `Seed #${seedTest.seed}`,
+          });
+          continue;
+        }
+
+        const sizeSummary = refExec.sizeSummary || seedTest.sizeSummary;
+        const inputDisplay = refExec.inputDisplay || `Seed #${seedTest.seed}`;
+        setRunningMessage(
+          `Running ${langShort} test ${doneCount} / ${totalToRun} (${seedTest.label})...`
+        );
+
+        const userExec = isJava
+          ? await runCompiledJavaTest({
+              wasmBytes: compiled.wasmBytes,
+              runtimeJsText: compiled.runtimeJsText,
+              params: problem.params || [],
+              args: refExec.traceArgs,
+              expected: refExec.result,
+              hasExpected: true,
+            })
+          : await runCompiledCppTest({
+              wasmBytes: compiled.wasmBytes,
+              params: problem.params || [],
+              args: refExec.traceArgs,
+              expected: refExec.result,
+            });
+
+        if (userExec.status !== 'ok') {
+          cases.push({
+            label: seedTest.label,
+            sizeSummary,
+            isLargeSeed: true,
+            seedTest,
+            inputSizeEstimate: Number(seedTest.sizeHint || 0),
+            status: userExec.status,
+            passed: false,
+            error: userExec.error,
+            errorName: userExec.errorName,
+            logs: userExec.logs,
+            runtimeMs: userExec.runtimeMs,
+            expected: refExec.result,
+            inputDisplay,
+          });
+        } else {
+          const passed = areOutputsEqual(
+            userExec.result,
+            refExec.result,
+            problem.anyOrder
+          );
+          cases.push({
+            label: seedTest.label,
+            sizeSummary,
+            isLargeSeed: true,
+            seedTest,
+            inputSizeEstimate: Number(seedTest.sizeHint || 0),
+            status: 'ok',
+            passed,
+            actual: userExec.result,
+            expected: refExec.result,
+            logs: userExec.logs,
+            runtimeMs: userExec.runtimeMs,
+            inputDisplay,
+          });
+        }
+      }
+    } else {
+      // ---------- JavaScript Submit (existing flow untouched) ----------
+      // 1. Stored small/example tests
+      for (let i = 0; i < storedTests.length; i++) {
+        const test = storedTests[i];
+        const args = (problem.params || []).map((p) => test.input?.[p.name]);
+        const inputSizeEstimate = estimateArgsSize(args);
+        const inputDisplay = formatTruncatedInput(test.input, problem.params);
+        const sizeSummary =
+          test.sizeSummary || describeInputSize(test.input, problem.params);
+        const label =
+          test.label || (test.isExample ? `Example ${i + 1}` : `Case ${i + 1}`);
+
+        const exec = await runCodeInWorker({
+          code: submittedCode,
+          functionName: problem.functionName,
+          args,
+          params: problem.params || [],
+          returnType: problem.returnType || '',
         });
+
+        if (exec.status !== 'ok') {
+          cases.push({
+            label,
+            sizeSummary,
+            isLargeSeed: false,
+            args,
+            inputSizeEstimate,
+            status: exec.status,
+            passed: false,
+            error: exec.error,
+            errorName: exec.errorName,
+            logs: exec.logs,
+            runtimeMs: exec.runtimeMs,
+            expected: test.expected,
+            inputDisplay,
+          });
+        } else {
+          const passed = areOutputsEqual(
+            exec.result,
+            test.expected,
+            problem.anyOrder
+          );
+          cases.push({
+            label,
+            sizeSummary,
+            isLargeSeed: false,
+            args,
+            inputSizeEstimate,
+            status: 'ok',
+            passed,
+            actual: exec.result,
+            expected: test.expected,
+            logs: exec.logs,
+            runtimeMs: exec.runtimeMs,
+            inputDisplay,
+          });
+        }
+      }
+
+      // 2. Large seed-based tests (regenerated inside Web Worker — never stored in MongoDB)
+      for (const seedTest of seedTests) {
+        // Worker 1: compute expected output from referenceSolution (never brute force)
+        const refExec = await runSeedTestInWorker({
+          code: problem.referenceSolution,
+          functionName: problem.functionName,
+          seedTest,
+          inputGenerator: problem.inputGenerator,
+          params: problem.params,
+          returnType: problem.returnType || '',
+          constraints: problem.constraints,
+          statement: problem.statement || '',
+        });
+
+        if (refExec.status !== 'ok') {
+          cases.push({
+            label: seedTest.label,
+            sizeSummary: refExec.sizeSummary || seedTest.sizeSummary,
+            isLargeSeed: true,
+            seedTest,
+            inputSizeEstimate: Number(seedTest.sizeHint || 0),
+            status: 'error',
+            passed: false,
+            errorName: 'TestGenerationError',
+            error: `Could not run reference solution for ${seedTest.label}: ${refExec.error}`,
+            logs: [],
+            runtimeMs: refExec.runtimeMs || 0,
+            inputDisplay: refExec.inputDisplay || `Seed #${seedTest.seed}`,
+          });
+          continue;
+        }
+
+        // Worker 2: run user code on the exact same seeded input with a strict 3s timeout
+        const userExec = await runSeedTestInWorker({
+          code: submittedCode,
+          functionName: problem.functionName,
+          seedTest,
+          inputGenerator: problem.inputGenerator,
+          params: problem.params,
+          returnType: problem.returnType || '',
+          constraints: problem.constraints,
+          statement: problem.statement || '',
+          returnTraceArgs: true,
+        });
+
+        const sizeSummary =
+          userExec.sizeSummary || refExec.sizeSummary || seedTest.sizeSummary;
+        const inputDisplay =
+          userExec.inputDisplay || refExec.inputDisplay || `Seed #${seedTest.seed}`;
+
+        if (userExec.status !== 'ok') {
+          cases.push({
+            label: seedTest.label,
+            sizeSummary,
+            isLargeSeed: true,
+            seedTest,
+            args: Array.isArray(userExec.traceArgs) ? userExec.traceArgs : null,
+            inputSizeEstimate: Number(seedTest.sizeHint || 0),
+            status: userExec.status,
+            passed: false,
+            error: userExec.error,
+            errorName: userExec.errorName,
+            logs: userExec.logs,
+            runtimeMs: userExec.runtimeMs,
+            expected: refExec.result,
+            inputDisplay,
+          });
+        } else {
+          const passed = areOutputsEqual(
+            userExec.result,
+            refExec.result,
+            problem.anyOrder
+          );
+          cases.push({
+            label: seedTest.label,
+            sizeSummary,
+            isLargeSeed: true,
+            seedTest,
+            args: Array.isArray(userExec.traceArgs) ? userExec.traceArgs : null,
+            inputSizeEstimate: Number(seedTest.sizeHint || 0),
+            status: 'ok',
+            passed,
+            actual: userExec.result,
+            expected: refExec.result,
+            logs: userExec.logs,
+            runtimeMs: userExec.runtimeMs,
+            inputDisplay,
+          });
+        }
       }
     }
 
@@ -1802,12 +2333,14 @@ export default function ProblemDetailPage() {
     setSubmitResult({
       noTests: false,
       submittedCode,
+      compileMs: submitCompileMs,
       passedCount,
       totalCount: cases.length,
       allPassed,
       cases,
     });
     setRunning(false);
+    setRunningMessage('');
 
     // Phase 7: unlock "Try an easier one" on a non-easier problem after
     // all 3 hints have been used AND another Submit fails.
@@ -1919,6 +2452,7 @@ export default function ProblemDetailPage() {
           problemSlug: problem.slug,
           attemptId: activeAttemptIdRef.current || undefined,
           level,
+          language,
           userCode: code,
           userQuestion,
           lastFailedTest,
@@ -2036,10 +2570,12 @@ export default function ProblemDetailPage() {
   }
 
   const signature = formatSignature(problem);
-  const fileName = problem.functionName
-    ? `${problem.functionName}.js`
-    : `${problem.slug}.js`;
+  const langMeta = getLanguageMeta(language);
+  const fileName = getFileNameForLanguage(problem, language);
   const isUnverified = problem.verificationStatus === 'unverified';
+  const passedLanguage = normalizeLanguage(
+    activeAttempt?.passedLanguage || activeAttempt?.language || 'javascript'
+  );
 
   const hasActivePipeline =
     stages.stage1.status !== 'idle' ||
@@ -2419,7 +2955,11 @@ export default function ProblemDetailPage() {
       const res = await authFetch('/api/rooms', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ problemSlug: problem.slug }),
+        body: JSON.stringify({
+          problemSlug: problem.slug,
+          language,
+          starterCode: getStarterCodeForLanguage(problem, language),
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.room?.roomCode) {
@@ -3006,7 +3546,19 @@ export default function ProblemDetailPage() {
             )}
             <span className="editor-tab-dot" />
             <span>{fileName}</span>
-            <span className="editor-lang">JavaScript</span>
+            <select
+              className="lang-select"
+              aria-label="Programming language"
+              value={language}
+              disabled={running || dryRunBusy}
+              onChange={(e) => handleLanguageChange(e.target.value)}
+            >
+              {SUPPORTED_LANGUAGES.map((lang) => (
+                <option key={lang.id} value={lang.id}>
+                  {lang.label}
+                </option>
+              ))}
+            </select>
           </div>
 
           <div className="editor-toolbar-actions">
@@ -3025,15 +3577,21 @@ export default function ProblemDetailPage() {
               type="button"
               className="btn-secondary"
               disabled={running || dryRunBusy || stage1Busy}
-              onClick={() => handleCodeChange(problem.starterCode || '')}
+              onClick={() =>
+                handleCodeChange(getStarterCodeForLanguage(problem, language))
+              }
             >
               Reset
             </button>
             <button
               type="button"
               className="btn-secondary"
-              disabled={runDisabled}
-              title="Step through your code line-by-line on the current Test Input"
+              disabled={runDisabled || !langMeta.supportsDryRun}
+              title={
+                langMeta.supportsDryRun
+                  ? 'Step through your code line-by-line on the current Test Input'
+                  : 'Dry run is available for JavaScript only'
+              }
               onClick={handleDryRun}
             >
               {dryRunPhase === 'preparing'
@@ -3104,10 +3662,37 @@ export default function ProblemDetailPage() {
           </div>
         )}
 
+        {(language === 'cpp' || language === 'java') &&
+          compilerStatus &&
+          compilerStatus.phase !== 'ready' && (
+            <div
+              className={`compiler-status-bar ${
+                compilerStatus.phase === 'error' ? 'error' : ''
+              }`}
+              role="status"
+            >
+              <span
+                className={`status-dot ${
+                  compilerStatus.phase === 'error' ? 'err' : 'warn pulse-dot'
+                }`}
+              />
+              <span>{compilerStatus.message}</span>
+              {compilerStatus.phase === 'downloading' && (
+                <div className="compiler-progress-track">
+                  <div
+                    className="compiler-progress-fill"
+                    style={{ width: `${compilerStatus.percent || 0}%` }}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
         <div className="editor-area">
           <CodeEditor
             value={code}
             onChange={handleCodeChange}
+            language={langMeta.monacoLanguage}
             highlightedLine={activeDryRunLine}
           />
         </div>
@@ -3197,6 +3782,7 @@ export default function ProblemDetailPage() {
           ) : bottomTab === 'result' ? (
             <ResultPanel
               running={running}
+              runningMessage={runningMessage}
               runResult={runResult}
               submitResult={submitResult}
               activeMode={activeMode}
@@ -3205,15 +3791,27 @@ export default function ProblemDetailPage() {
               }
               verificationNote={problem.verificationNote}
               tierWarnings={problem.tierWarnings}
-              onDryRunFailedCase={handleDryRunFailedCase}
+              onDryRunFailedCase={
+                langMeta.supportsDryRun ? handleDryRunFailedCase : null
+              }
             />
           ) : bottomTab === 'dryrun' ? (
-            <DryRunPlayer
-              phase={dryRunPhase}
-              dryRunData={dryRunData}
-              currentStepIndex={dryRunStepIndex}
-              onStepChange={setDryRunStepIndex}
-            />
+            langMeta.supportsDryRun ? (
+              <DryRunPlayer
+                phase={dryRunPhase}
+                dryRunData={dryRunData}
+                currentStepIndex={dryRunStepIndex}
+                onStepChange={setDryRunStepIndex}
+              />
+            ) : (
+              <div className="runner-panel-body">
+                <div className="hint-box" style={{ marginTop: 0 }}>
+                  Dry run is available for <strong>JavaScript</strong> only.
+                  Switch the language dropdown to JavaScript to step through
+                  your code line by line.
+                </div>
+              </div>
+            )
           ) : bottomTab === 'hints' ? (
             <HintPanel
               isLoggedIn={Boolean(user)}
@@ -3242,7 +3840,16 @@ export default function ProblemDetailPage() {
               aiHelpQuota={aiHelpQuota}
               loading={explanationLoading}
               error={explanationError}
-              canDryRun={Boolean(problem.functionName && savedPassedCode.trim())}
+              canDryRun={Boolean(
+                problem.functionName &&
+                  savedPassedCode.trim() &&
+                  passedLanguage === 'javascript'
+              )}
+              dryRunDisabledReason={
+                passedLanguage !== 'javascript'
+                  ? 'Dry run is available for JavaScript passing solutions only.'
+                  : ''
+              }
               hasExample={Boolean(problem.examples?.length > 0)}
               onGenerate={handleGenerateExplanation}
               onDryRunPassedCode={handleDryRunPassedCode}

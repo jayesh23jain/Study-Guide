@@ -22,7 +22,12 @@ const CURSOR_LABEL_TIMEOUT_MS = 2000;
  *   past the end of the line (or docked top-right if the line is full-width) so it
  *   NEVER covers code.
  */
-export default function CollaborativeEditor({ ydoc, awareness, onCodeChange }) {
+export default function CollaborativeEditor({
+  ydoc,
+  awareness,
+  language = 'javascript',
+  onCodeChange,
+}) {
   const editorRef = useRef(null);
   const bindingRef = useRef(null);
   const onCodeChangeRef = useRef(onCodeChange);
@@ -311,11 +316,22 @@ export default function CollaborativeEditor({ ydoc, awareness, onCodeChange }) {
   const inlineTags = nameTags.filter((t) => !t.docked);
   const dockedTags = nameTags.filter((t) => t.docked);
 
+  // Keep Monaco model syntax highlighting synced when the room language changes
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editorReady || !editor || !window.monaco) return;
+    const model = editor.getModel();
+    if (model) {
+      window.monaco.editor.setModelLanguage(model, language || 'javascript');
+    }
+  }, [editorReady, language]);
+
   return (
     <div className="editor-mount collab-editor-mount">
       {cursorStyles && <style>{cursorStyles}</style>}
       <Editor
         height="100%"
+        language={language}
         defaultLanguage="javascript"
         theme="vs-dark"
         onMount={handleMount}

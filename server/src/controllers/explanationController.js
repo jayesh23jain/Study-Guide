@@ -73,15 +73,27 @@ function parseExplanationJson(rawText) {
   };
 }
 
+const LANGUAGE_LABELS = {
+  javascript: 'JavaScript',
+  cpp: 'C++',
+  java: 'Java',
+};
+
+function formatLanguageLabel(lang) {
+  return LANGUAGE_LABELS[String(lang || '').toLowerCase().trim()] || 'JavaScript';
+}
+
 /**
- * Generates a structured explanation of the user's passing JavaScript code
+ * Generates a structured explanation of the user's passing solution
  * using Groq ONLY (never calls Gemini, never sends referenceSolution).
  */
 export async function generateExplanationFromGroq({
   problem,
   passedCode,
+  language = 'javascript',
   callGroqImpl = callGroqChat,
 }) {
+  const langLabel = formatLanguageLabel(language);
   const signature = problem.functionName
     ? `${problem.functionName}(${(problem.params || []).map((p) => `${p.name}: ${p.type}`).join(', ')})${problem.returnType ? ` -> ${problem.returnType}` : ''}`
     : 'Not specified';
@@ -90,7 +102,7 @@ export async function generateExplanationFromGroq({
     .map((c) => `- ${c.description}`)
     .join('\n');
 
-  const systemPrompt = `You are a concise computer science tutor explaining a student's OWN passing JavaScript solution.
+  const systemPrompt = `You are a concise computer science tutor explaining a student's OWN passing ${langLabel} solution.
 Return ONLY valid JSON with these exact 4 keys:
 {
   "idea": "2 to 3 clear sentences explaining the core idea of THIS student's passing solution.",
@@ -109,10 +121,11 @@ Rules:
 
   const userPrompt = [
     `Problem: ${problem.title} (${problem.difficulty})`,
+    `Language: ${langLabel}`,
     `Function signature: ${signature}`,
     `Statement:\n${problem.statement}`,
     constraintsText ? `Constraints:\n${constraintsText}` : '',
-    `Student's passing JavaScript code:\n${String(passedCode).slice(0, MAX_PASSED_CODE_CHARS)}`,
+    `Student's passing ${langLabel} code:\n${String(passedCode).slice(0, MAX_PASSED_CODE_CHARS)}`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -242,6 +255,7 @@ export async function requestExplanation(req, res, next) {
       generated = await generateExplanationFromGroq({
         problem,
         passedCode,
+        language: attempt.passedLanguage || attempt.language || 'javascript',
       });
     } catch (err) {
       // Never burn daily quota when Groq fails (429, wrong key, unavailable model, etc.)

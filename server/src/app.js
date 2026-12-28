@@ -73,6 +73,26 @@ const shouldServeClient =
   fs.existsSync(CLIENT_INDEX_HTML);
 
 if (shouldServeClient) {
+  app.use(
+    '/clang-assets',
+    express.static(path.join(CLIENT_DIST_DIR, 'clang-assets'), {
+      maxAge: '365d',
+      immutable: true,
+      setHeaders(res) {
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+      },
+    })
+  );
+  app.use(
+    '/teavm-assets',
+    express.static(path.join(CLIENT_DIST_DIR, 'teavm-assets'), {
+      maxAge: '365d',
+      immutable: true,
+      setHeaders(res) {
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+      },
+    })
+  );
   app.use(express.static(CLIENT_DIST_DIR));
   app.get('*', (_req, res) => {
     res.sendFile(CLIENT_INDEX_HTML);

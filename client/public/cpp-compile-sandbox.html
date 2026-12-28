@@ -1,0 +1,338 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>C++23 Clang Compiler Sandbox</title>
+  </head>
+  <body>
+    <script>
+      /**
+       * Opaque-origin (sandbox="allow-scripts", NO allow-same-origin) iframe
+       * with CSP `connect-src 'none'` dedicated ONLY to compiling C++23 -> wasm32-wasi
+       * bytes using Clang 22 WebAssembly.
+       *
+       * Caching architecture (preserves strict opaque sandbox):
+       * - Parent page fetches & caches `/clang-assets/*` in Cache API (persists across
+       *   page reloads!) and transfers the raw ArrayBuffers via postMessage.
+       * - This iframe NEVER touches network, localStorage, cookies, IndexedDB, or Cache API.
+       * - A persistent Blob Worker inside this iframe keeps Clang warm in RAM across runs,
+       *   injects `bits/stdc++.h` into memfs, and compiles with `-std=gnu++23`.
+       * - Never executes user code — execution runs in air-gapped `/cpp-exec-sandbox.html`.
+       */
+      (function () {
+        'use strict';
+
+        let worker = null;
+        let workerReady = false;
+        let workerBusy = false;
+        let currentPending = null;
+
+        const COMPILER_WORKER_SOURCE = `
+          'use strict';
+
+          let initialized = false;
+          let toolchainPromise = null;
+          let bitsInstalled = false;
+
+          const VIRTUAL_BASE = 'https://clang-assets.invalid/';
+
+          self.onmessage = async (event) => {
+            const msg = event.data || {};
+
+            if (msg.type === 'init') {
+              if (initialized) {
+                self.postMessage({ type: 'inited', ok: true });
+                return;
+              }
+              try {
+                const buffers = msg.buffers || {};
+                const bitsHeader = String(msg.bitsHeader || '');
+                const bundleText = new TextDecoder('utf-8').decode(
+                  new Uint8Array(buffers['clang-wasm-toolchain.global.js'])
+                );
+
+                // Install virtual in-memory fetch ONLY for VIRTUAL_BASE (zero real network!)
+                self.fetch = async function virtualClangFetch(input) {
+                  const url =
+                    typeof input === 'string'
+                      ? input
+                      : input && typeof input.url === 'string'
+                        ? input.url
+                        : String(input || '');
+                  if (!url.startsWith(VIRTUAL_BASE)) {
+                    throw new TypeError('Network access disabled inside C++ compiler sandbox: ' + url);
+                  }
+                  let rel = url.slice(VIRTUAL_BASE.length);
+                  while (rel.startsWith('/')) rel = rel.slice(1);
+                  const buf = buffers[rel];
+                  if (!buf) {
+                    return new Response('Not found: ' + rel, { status: 404 });
+                  }
+                  const contentType = rel.endsWith('.json')
+                    ? 'application/json'
+                    : rel.endsWith('.js')
+                      ? 'application/javascript'
+                      : 'application/octet-stream';
+                  return new Response(buf.slice(0), {
+                    status: 200,
+                    headers: { 'Content-Type': contentType }
+                  });
+                };
+
+                // Load the IIFE toolchain bundle (declares var clangWasmToolchain) onto self
+                new Function(
+                  bundleText +
+                    ';if (typeof clangWasmToolchain !== "undefined") { self.clangWasmToolchain = clangWasmToolchain; }'
+                )();
+                if (!self.clangWasmToolchain || typeof self.clangWasmToolchain.createToolchain !== 'function') {
+                  throw new Error('Could not initialize Clang WASM toolchain bundle.');
+                }
+
+                initialized = true;
+                toolchainPromise = self.clangWasmToolchain
+                  .createToolchain({ baseUrl: VIRTUAL_BASE })
+                  .then((tc) => {
+                    if (bitsHeader && !bitsInstalled) {
+                      tc.addFile('bits/stdc++.h', bitsHeader);
+                      tc.addFile('include/c++/v1/bits/stdc++.h', bitsHeader);
+                      bitsInstalled = true;
+                    }
+                    return tc;
+                  });
+
+                await toolchainPromise;
+                self.postMessage({ type: 'inited', ok: true });
+              } catch (err) {
+                initialized = false;
+                toolchainPromise = null;
+                self.postMessage({
+                  type: 'inited',
+                  ok: false,
+                  error: err?.message || String(err),
+                });
+              }
+              return;
+            }
+
+            if (msg.type === 'compile') {
+              const { runId, code, std = 'gnu++23', compileArgs = [] } = msg;
+              const startedAt = performance.now();
+              try {
+                if (!toolchainPromise) {
+                  throw new Error('Clang compiler is not initialized.');
+                }
+                const tc = await toolchainPromise;
+                const result = await tc.lock(async () => {
+                  const args = [
+                    ...self.clangWasmToolchain.CLANG_DRIVER_DEFAULT_ARGS,
+                    '-I.',
+                    '-std=' + std,
+                    ...(Array.isArray(compileArgs) ? compileArgs : []),
+                  ];
+                  const captured = await tc.captureCompilerOutput(() =>
+                    tc.runtime.compileArtifact(code, {
+                      language: 'C++',
+                      fileName: 'main.cpp',
+                      compileArgs: args,
+                    })
+                  );
+                  const compileMs = Math.round(performance.now() - startedAt);
+                  if (captured.error) {
+                    const diags = self.clangWasmToolchain.compilerDiagnostics(captured.raw);
+                    return {
+                      ok: false,
+                      errors: diags.length
+                        ? diags
+                        : [String(captured.error?.message || captured.error)],
+                      compileMs,
+                    };
+                  }
+                  const bytes = new Uint8Array(captured.result.bytes);
+                  return {
+                    ok: true,
+                    wasmBytes: bytes,
+                    compileMs,
+                  };
+                });
+
+                if (result.ok) {
+                  self.postMessage(
+                    { type: 'done', runId, ...result },
+                    [result.wasmBytes.buffer]
+                  );
+                } else {
+                  self.postMessage({ type: 'done', runId, ...result });
+                }
+              } catch (err) {
+                self.postMessage({
+                  type: 'done',
+                  runId,
+                  ok: false,
+                  errors: [err?.message || String(err)],
+                  compileMs: Math.round(performance.now() - startedAt),
+                });
+              }
+            }
+          };
+        `;
+
+        function resetWorker() {
+          if (worker) {
+            try {
+              worker.terminate();
+            } catch (_) {}
+          }
+          worker = null;
+          workerReady = false;
+          workerBusy = false;
+        }
+
+        function spawnWorker() {
+          resetWorker();
+          const blob = new Blob([COMPILER_WORKER_SOURCE], {
+            type: 'application/javascript',
+          });
+          const url = URL.createObjectURL(blob);
+          worker = new Worker(url);
+          URL.revokeObjectURL(url);
+
+          worker.onmessage = (ev) => {
+            const d = ev.data || {};
+            if (d.type === 'inited') {
+              workerReady = Boolean(d.ok);
+              if (!d.ok) resetWorker();
+              window.parent.postMessage(
+                { type: 'cpp-compile:inited', ok: Boolean(d.ok), error: d.error || '' },
+                '*'
+              );
+              return;
+            }
+            if (d.type === 'done' && currentPending && d.runId === currentPending.runId) {
+              const p = currentPending;
+              currentPending = null;
+              workerBusy = false;
+              clearTimeout(p.timer);
+              const transfer = d.wasmBytes instanceof Uint8Array ? [d.wasmBytes.buffer] : [];
+              window.parent.postMessage(
+                { type: 'cpp-compile:result', runId: d.runId, result: d },
+                '*',
+                transfer
+              );
+            }
+          };
+
+          worker.onerror = (ev) => {
+            const errMsg = ev.message || 'Clang compiler worker crashed.';
+            if (currentPending) {
+              const p = currentPending;
+              currentPending = null;
+              clearTimeout(p.timer);
+              window.parent.postMessage(
+                {
+                  type: 'cpp-compile:result',
+                  runId: p.runId,
+                  result: { ok: false, errors: [errMsg] },
+                },
+                '*'
+              );
+            } else if (!workerReady) {
+              window.parent.postMessage(
+                { type: 'cpp-compile:inited', ok: false, error: errMsg },
+                '*'
+              );
+            }
+            resetWorker();
+          };
+          return worker;
+        }
+
+        window.addEventListener('message', (event) => {
+          if (event.source !== window.parent) return;
+          const data = event.data || {};
+
+          if (data.type === 'cpp-compile:init') {
+            if (worker && workerReady) {
+              window.parent.postMessage({ type: 'cpp-compile:inited', ok: true }, '*');
+              return;
+            }
+            const w = spawnWorker();
+            const transfer = Object.values(data.buffers || {}).filter(
+              (b) => b instanceof ArrayBuffer
+            );
+            w.postMessage(
+              {
+                type: 'init',
+                buffers: data.buffers || {},
+                bitsHeader: data.bitsHeader || '',
+              },
+              transfer
+            );
+            return;
+          }
+
+          if (data.type === 'cpp-compile:run') {
+            if (!worker || !workerReady) {
+              window.parent.postMessage(
+                {
+                  type: 'cpp-compile:result',
+                  runId: data.runId,
+                  result: {
+                    ok: false,
+                    needsInit: true,
+                    errors: ['C++ compiler needs re-initialization.'],
+                  },
+                },
+                '*'
+              );
+              return;
+            }
+            if (workerBusy) {
+              window.parent.postMessage(
+                {
+                  type: 'cpp-compile:result',
+                  runId: data.runId,
+                  result: { ok: false, errors: ['C++ compiler is busy with another request.'] },
+                },
+                '*'
+              );
+              return;
+            }
+
+            workerBusy = true;
+            const timeoutMs = Number(data.timeoutMs || 35000);
+            const timer = setTimeout(() => {
+              if (!currentPending || currentPending.runId !== data.runId) return;
+              currentPending = null;
+              resetWorker();
+              window.parent.postMessage(
+                {
+                  type: 'cpp-compile:result',
+                  runId: data.runId,
+                  result: {
+                    ok: false,
+                    timedOut: true,
+                    errors: [
+                      'C++ compilation timed out (' + (timeoutMs / 1000) + 's) and the compiler worker was reset.',
+                    ],
+                  },
+                },
+                '*'
+              );
+            }, timeoutMs);
+
+            currentPending = { runId: data.runId, timer };
+            worker.postMessage({
+              type: 'compile',
+              runId: data.runId,
+              code: data.code || '',
+              std: data.std || 'gnu++23',
+              compileArgs: data.compileArgs || [],
+            });
+          }
+        });
+
+        window.parent.postMessage({ type: 'cpp-compile:ready' }, '*');
+      })();
+    </script>
+  </body>
+</html>

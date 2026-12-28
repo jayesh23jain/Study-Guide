@@ -20,6 +20,15 @@ import {
 
 const MAX_USER_CODE_CHARS = 6000;
 const MAX_QUESTION_CHARS = 500;
+const LANGUAGE_LABELS = {
+  javascript: 'JavaScript',
+  cpp: 'C++ (gnu++23)',
+  java: 'Java',
+};
+
+function formatLanguageLabel(lang) {
+  return LANGUAGE_LABELS[String(lang || '').toLowerCase().trim()] || 'JavaScript';
+}
 
 function canAccessProblem(problem, userId) {
   if (!problem) return false;
@@ -90,11 +99,13 @@ function formatFailedTestForPrompt(lastFailedTest) {
 export function buildUserPrompt({
   problem,
   level,
+  language = 'javascript',
   cleanCode,
   cleanQuestion,
   lastFailedTest,
   previousHintText = '',
 }) {
+  const langLabel = formatLanguageLabel(language);
   const signature = problem.functionName
     ? `${problem.functionName}(${(problem.params || []).map((p) => `${p.name}: ${p.type}`).join(', ')})${problem.returnType ? ` -> ${problem.returnType}` : ''}`
     : 'Not specified';
@@ -114,13 +125,14 @@ export function buildUserPrompt({
   // Never pass problem.concepts or any reference solution to the hint model
   return [
     `Problem: ${problem.title} (${problem.difficulty})`,
+    `Language: ${langLabel}`,
     `Function signature: ${signature}`,
     problem.anyOrder ? 'Return order rule: Any order is accepted.' : '',
     `Statement:\n${problem.statement}`,
     constraintsText ? `Constraints:\n${constraintsText}` : '',
     cleanCode.trim()
-      ? `User's current code:\n${cleanCode}`
-      : "User's current code: (none written yet)",
+      ? `User's current ${langLabel} code:\n${cleanCode}`
+      : `User's current ${langLabel} code: (none written yet)`,
     `User's last failed test:\n${formatFailedTestForPrompt(lastFailedTest)}`,
     hitTle ? 'Note: The last failed test hit Time Limit Exceeded.' : '',
     retrySection,
@@ -161,6 +173,7 @@ async function defaultGroqHintProvider({ systemPrompt, userPrompt, temperature }
 export async function generateHint({
   problem,
   level,
+  language = 'javascript',
   cleanCode = '',
   cleanQuestion = '',
   lastFailedTest = null,
@@ -171,6 +184,7 @@ export async function generateHint({
   const userPrompt = buildUserPrompt({
     problem,
     level,
+    language,
     cleanCode,
     cleanQuestion,
     lastFailedTest,
@@ -295,11 +309,18 @@ export async function requestHint(req, res, next) {
       problemSlug,
       attemptId,
       level: rawLevel,
+      language: rawLanguage,
       userCode = '',
       userQuestion = '',
       lastFailedTest = null,
       retry = false,
     } = req.body || {};
+
+    const cleanLang = ['javascript', 'cpp', 'java'].includes(
+      String(rawLanguage || '').toLowerCase().trim()
+    )
+      ? String(rawLanguage).toLowerCase().trim()
+      : null;
 
     const slug = String(problemSlug || '').toLowerCase().trim();
     const level = Number(rawLevel);
@@ -378,11 +399,14 @@ export async function requestHint(req, res, next) {
       });
     }
 
+    const effectiveLanguage = cleanLang || attempt?.language || 'javascript';
+
     let generated;
     try {
       generated = await generateHint({
         problem,
         level,
+        language: effectiveLanguage,
         cleanCode,
         cleanQuestion,
         lastFailedTest,
@@ -421,6 +445,7 @@ export async function requestHint(req, res, next) {
       attempt = await Attempt.create({
         user: req.user._id,
         problem: problem._id,
+        language: effectiveLanguage,
         code: cleanCode || problem.starterCode || '',
         status: 'in_progress',
         hintsUsed: level,
@@ -429,6 +454,7 @@ export async function requestHint(req, res, next) {
         date: new Date(),
       });
     } else {
+      if (cleanLang) attempt.language = cleanLang;
       if (cleanCode && cleanCode !== attempt.code) {
         attempt.code = cleanCode;
       }

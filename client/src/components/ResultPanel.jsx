@@ -53,6 +53,7 @@ function UnverifiedWarning({ verificationNote }) {
  */
 export default function ResultPanel({
   running,
+  runningMessage = '',
   runResult,
   submitResult,
   activeMode,
@@ -75,8 +76,11 @@ export default function ResultPanel({
     return (
       <div className="runner-panel-body">
         <div className="status-banner">
-          <span className="status-dot warn" />
-          <span>Running in browser Web Worker (3s timeout per test)...</span>
+          <span className="status-dot warn pulse-dot" />
+          <span>
+            {runningMessage ||
+              'Running in browser Web Worker (3s timeout per test)...'}
+          </span>
         </div>
       </div>
     );
@@ -84,6 +88,28 @@ export default function ResultPanel({
 
   // Submit mode
   if (activeMode === 'submit' && submitResult) {
+    if (submitResult.compileError) {
+      return (
+        <div className="runner-panel-body">
+          <div className="status-banner error" role="alert">
+            <span className="status-dot err" />
+            <span>Compile Error</span>
+            {typeof submitResult.compileMs === 'number' && (
+              <span className="banner-runtime">
+                {submitResult.compileMs} ms
+              </span>
+            )}
+          </div>
+          <div className="result-section">
+            <div className="result-label">Compiler Diagnostics</div>
+            <pre className="result-code result-code-err">
+              {submitResult.compileError}
+            </pre>
+          </div>
+        </div>
+      );
+    }
+
     if (submitResult.noTests) {
       return (
         <div className="runner-panel-body">
@@ -141,6 +167,11 @@ export default function ResultPanel({
         <div className={`status-banner ${summaryBannerClass}`}>
           <span className={`status-dot ${summaryDotClass}`} />
           <span>{summaryText}</span>
+          {typeof submitResult.compileMs === 'number' && (
+            <span className="banner-runtime">
+              Compiled once in {submitResult.compileMs} ms
+            </span>
+          )}
         </div>
 
         <div className="case-tabs" role="tablist">
@@ -318,7 +349,11 @@ export default function ResultPanel({
         <div className={`status-banner ${bannerClass}`}>
           <span className={`status-dot ${bannerDot}`} />
           <span>{bannerText}</span>
-          <span className="banner-runtime">{runResult.runtimeMs} ms</span>
+          <span className="banner-runtime">
+            {typeof runResult.compileMs === 'number'
+              ? `Compile: ${runResult.compileMs} ms · Run: ${runResult.runtimeMs} ms`
+              : `${runResult.runtimeMs} ms`}
+          </span>
         </div>
 
         {runResult.inputDisplay && (

@@ -36,6 +36,7 @@ export default function ExplanationPanel({
   loading = false,
   error = null,
   canDryRun = false,
+  dryRunDisabledReason = '',
   hasExample = false,
   onGenerate,
   onDryRunPassedCode,
@@ -170,7 +171,7 @@ export default function ExplanationPanel({
           title={
             canDryRun
               ? 'Dry run your saved passing code in the Phase 3 player'
-              : 'Requires a valid function signature'
+              : dryRunDisabledReason || 'Requires a valid function signature'
           }
           onClick={onDryRunPassedCode}
         >

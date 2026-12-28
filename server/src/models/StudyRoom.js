@@ -39,6 +39,11 @@ const studyRoomSchema = new mongoose.Schema(
       ref: 'User',
       default: [],
     },
+    language: {
+      type: String,
+      enum: ['javascript', 'cpp', 'java'],
+      default: 'javascript',
+    },
     // Persisted Y.encodeStateAsUpdate(ydoc) binary snapshot
     yjsState: {
       type: Buffer,

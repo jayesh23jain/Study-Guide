@@ -9,6 +9,7 @@ import {
 } from '../utils/spacedRepetition.js';
 
 const ALLOWED_STATUSES = new Set(['in_progress', 'passed', 'failed']);
+const ALLOWED_LANGUAGES = new Set(['javascript', 'cpp', 'java']);
 const MAX_NOTES_LENGTH = 10000;
 const MAX_CODE_LENGTH = 100000;
 const MAX_DRY_RUN_INPUT_BYTES = 50000;
@@ -39,6 +40,7 @@ export async function saveAttempt(req, res, next) {
     const {
       problemSlug,
       attemptId,
+      language,
       code,
       status,
       passedTests,
@@ -50,6 +52,11 @@ export async function saveAttempt(req, res, next) {
       examplesOnly = false,
       revisionKey,
     } = req.body || {};
+
+    const cleanLanguage =
+      typeof language === 'string' && ALLOWED_LANGUAGES.has(language.trim().toLowerCase())
+        ? language.trim().toLowerCase()
+        : null;
 
     const cleanRevisionKey =
       typeof revisionKey === 'string' && revisionKey.trim()
@@ -161,11 +168,14 @@ export async function saveAttempt(req, res, next) {
       }
 
       const hasNotesText = typeof notes === 'string' && notes.length > 0;
+      const resolvedLang = cleanLanguage || 'javascript';
       const newAttemptFields = {
         user: req.user._id,
         problem: problem._id,
+        language: resolvedLang,
         code: typeof code === 'string' ? code : problem.starterCode || '',
         passedCode: isFullPassNow ? code : '',
+        passedLanguage: isFullPassNow ? resolvedLang : 'javascript',
         status: finalStatus,
         passedTests: Number.isFinite(passedTests) ? passedTests : 0,
         totalTests: Number.isFinite(totalTests) ? totalTests : 0,
@@ -192,8 +202,12 @@ export async function saveAttempt(req, res, next) {
             revisionKey: cleanRevisionKey,
           });
           if (!attempt) throw createErr;
+          if (cleanLanguage) attempt.language = cleanLanguage;
           if (typeof code === 'string') attempt.code = code;
-          if (isFullPassNow) attempt.passedCode = code;
+          if (isFullPassNow) {
+            attempt.passedCode = code;
+            attempt.passedLanguage = cleanLanguage || attempt.language || 'javascript';
+          }
           if (attempt.status !== 'passed' && requestedStatus) {
             attempt.status = requestedStatus;
           }
@@ -206,9 +220,11 @@ export async function saveAttempt(req, res, next) {
         }
       }
     } else {
+      if (cleanLanguage) attempt.language = cleanLanguage;
       if (typeof code === 'string') attempt.code = code;
       if (isFullPassNow) {
         attempt.passedCode = code;
+        attempt.passedLanguage = cleanLanguage || attempt.language || 'javascript';
       }
       attempt.status = finalStatus;
       if (Number.isFinite(passedTests)) attempt.passedTests = passedTests;
@@ -308,11 +324,20 @@ export async function startFreshAttempt(req, res, next) {
       { $set: { isActive: false } }
     );
 
+    const rawLang = String(req.body?.language || '').trim().toLowerCase();
+    const freshLang = ALLOWED_LANGUAGES.has(rawLang) ? rawLang : 'javascript';
+    const freshStarter =
+      typeof req.body?.starterCode === 'string' && req.body.starterCode.length <= MAX_CODE_LENGTH
+        ? req.body.starterCode
+        : problem.starterCode || '';
+
     const created = await Attempt.create({
       user: req.user._id,
       problem: problem._id,
-      code: problem.starterCode || '',
+      language: freshLang,
+      code: freshStarter,
       passedCode: '',
+      passedLanguage: freshLang,
       status: 'in_progress',
       passedTests: 0,
       totalTests: 0,

@@ -21,6 +21,7 @@ const AWARENESS_RATE_WINDOW_MS = 5000;
 const AWARENESS_RATE_MAX = 150;
 const CONTROL_RATE_WINDOW_MS = 10000;
 const CONTROL_RATE_MAX = 30;
+const ALLOWED_ROOM_LANGUAGES = new Set(['javascript', 'cpp', 'java']);
 
 function createSocketRateLimiter() {
   const buckets = new Map();
@@ -141,6 +142,7 @@ export async function syncRoomHistoryForParticipants(roomDoc, { codeText, notepa
       {
         $set: {
           problem: roomDoc.problem?._id || roomDoc.problem,
+          language: roomDoc.language || 'javascript',
           code: cleanCode,
           sharedNotepad: cleanNotepad,
           studyPartnerName: p.partnerName,
@@ -178,6 +180,7 @@ async function persistActiveRoom(roomCode) {
     { _id: entry.roomId },
     {
       $set: {
+        language: entry.language || 'javascript',
         yjsState: stateBuffer,
         codeText,
         notepadText,
@@ -269,6 +272,7 @@ async function getOrLoadActiveRoom(roomDoc) {
     hostName: roomDoc.host?.name || 'Host',
     guestName: roomDoc.guest?.name || '',
     ydoc,
+    language: roomDoc.language || 'javascript',
     approxDocBytes: Y.encodeStateAsUpdate(ydoc).byteLength,
     clients: new Map(),
     notepadOpen: false,
@@ -592,6 +596,7 @@ export function attachStudySocket(httpServer) {
           roomCode: cleanCode,
           role,
           color,
+          language: entry.language || 'javascript',
           update: Buffer.from(serverDiff),
           serverStateVector: Buffer.from(serverStateVector),
           participants,
@@ -754,6 +759,30 @@ export function attachStudySocket(httpServer) {
         open: entry.notepadOpen,
         byName: client.name,
       });
+    });
+
+    // Either person can switch the shared room language (JS / C++ / Java)
+    socket.on('room:language', ({ roomCode, language } = {}) => {
+      const code = String(roomCode || '');
+      if (!code || socket.data.roomCode !== code) return;
+
+      if (!checkSocketLimit('control', CONTROL_RATE_MAX, CONTROL_RATE_WINDOW_MS).allowed) {
+        return;
+      }
+
+      const entry = activeRooms.get(code);
+      const client = entry?.clients.get(socket.id);
+      if (!entry || !client) return;
+
+      const cleanLang = String(language || '').trim().toLowerCase();
+      if (!ALLOWED_ROOM_LANGUAGES.has(cleanLang)) return;
+
+      entry.language = cleanLang;
+      socket.to(code).emit('room:language', {
+        language: cleanLang,
+        byName: client.name,
+      });
+      scheduleRoomPersist(code);
     });
 
     // Show the other person's Run/Submit status (never touches solo Attempt status!)

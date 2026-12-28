@@ -73,8 +73,15 @@ export async function createRoom(req, res, next) {
       return res.status(404).json({ error: `Problem "${slug}" not found.` });
     }
 
+    const ALLOWED_ROOM_LANGS = new Set(['javascript', 'cpp', 'java']);
+    const requestedLang = String(req.body?.language || 'javascript').trim().toLowerCase();
+    const roomLanguage = ALLOWED_ROOM_LANGS.has(requestedLang) ? requestedLang : 'javascript';
     const roomCode = await generateUniqueRoomCode();
-    const initialCode = String(problem.starterCode || '').replace(/\r\n|\r/g, '\n');
+    const initialCode = String(
+      typeof req.body?.starterCode === 'string' && req.body.starterCode.length <= 20000
+        ? req.body.starterCode
+        : problem.starterCode || ''
+    ).replace(/\r\n|\r/g, '\n');
 
     // Initialize Yjs CRDT state with starterCode so first sync is immediately consistent
     const ydoc = new Y.Doc();
@@ -90,6 +97,7 @@ export async function createRoom(req, res, next) {
       host: req.user._id,
       guest: null,
       revokedUsers: [],
+      language: roomLanguage,
       yjsState,
       codeText: initialCode,
       notepadText: '',
@@ -101,6 +109,7 @@ export async function createRoom(req, res, next) {
         roomCode: created.roomCode,
         problemSlug: problem.slug,
         problemTitle: problem.title,
+        language: created.language,
         role: 'host',
         createdAt: created.createdAt,
       },
@@ -223,6 +232,7 @@ export async function getRoomByCode(req, res, next) {
       room: {
         roomCode: room.roomCode,
         role,
+        language: room.language || 'javascript',
         host: { _id: String(room.host._id), name: room.host.name },
         guest: room.guest
           ? { _id: String(room.guest._id), name: room.guest.name }

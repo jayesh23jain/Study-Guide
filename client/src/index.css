@@ -3733,3 +3733,69 @@ body,
   font-family: var(--font-mono, monospace);
   font-size: 0.8rem;
 }
+
+
+/* ---------- Language Selector, Compiler Progress & Licenses Modal ---------- */
+.lang-select {
+  background: #252526;
+  color: var(--text-bright, #f4f4f5);
+  border: 1px solid var(--border-subtle, #38383d);
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-size: 0.78rem;
+  font-family: var(--font-ui, sans-serif);
+  cursor: pointer;
+}
+
+.lang-select:focus {
+  outline: none;
+  border-color: var(--accent-coral, #ff6b6b);
+}
+
+.compiler-status-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  background: rgba(255, 180, 70, 0.08);
+  border-bottom: 1px solid rgba(255, 180, 70, 0.3);
+  font-size: 0.8rem;
+  color: var(--text-main, #d4d4d8);
+}
+
+.compiler-status-bar.error {
+  background: rgba(255, 107, 107, 0.1);
+  border-bottom-color: rgba(255, 107, 107, 0.4);
+  color: #fca5a5;
+}
+
+.compiler-progress-track {
+  flex: 0 1 160px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+  margin-left: auto;
+}
+
+.compiler-progress-fill {
+  height: 100%;
+  background: var(--accent-coral, #ff6b6b);
+  transition: width 0.15s ease;
+}
+
+.license-modal-card {
+  width: min(560px, 92vw);
+  max-height: 82vh;
+  overflow-y: auto;
+}
+
+.license-list {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 0.84rem;
+  color: var(--text-main, #d4d4d8);
+}

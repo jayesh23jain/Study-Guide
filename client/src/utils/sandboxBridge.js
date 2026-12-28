@@ -338,9 +338,15 @@ const CODE_RUNNER_BODY = `
     sizeSummary = describeInputSize(built.input, params);
     inputDisplay = formatTruncatedInput(built.input, params);
     execArgs = params.map(function (p) { return built.input[p.name]; });
-    // Keep a lightweight clone for "Dry run this test" ONLY when the seed input is
-    // small enough to pass back safely (very large seeds skip Dry run up front).
-    if (__payload.returnTraceArgs && Number(seedTest.sizeHint || 0) < 5000) {
+    // Keep a lightweight clone for "Dry run this test" (small seeds) OR full seedArgs
+    // when a compiled language (C++/Java) needs the exact generated input for WASI stdin.
+    if (__payload.returnSeedArgs) {
+      try {
+        traceArgs = __structuredClone(execArgs);
+      } catch (_) {
+        traceArgs = null;
+      }
+    } else if (__payload.returnTraceArgs && Number(seedTest.sizeHint || 0) < 5000) {
       try {
         traceArgs = __structuredClone(execArgs);
       } catch (_) {
@@ -1567,6 +1573,7 @@ export async function runSeedTestInSandbox(
     constraints = [],
     statement = '',
     returnTraceArgs = false,
+    returnSeedArgs = false,
   },
   timeoutMs = 3000
 ) {
@@ -1598,6 +1605,7 @@ export async function runSeedTestInSandbox(
       constraints,
       statement,
       returnTraceArgs,
+      returnSeedArgs,
     },
     timeoutMs,
     onTimeout: () => ({

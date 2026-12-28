@@ -361,6 +361,13 @@ export default function HistoryPage() {
                     >
                       {prob.difficulty}
                     </span>
+                    <span className="badge badge-neutral">
+                      {attempt.language === 'cpp'
+                        ? 'C++'
+                        : attempt.language === 'java'
+                          ? 'Java'
+                          : 'JS'}
+                    </span>
                     {!isStudySession && attempt.isActive && (
                       <span className="badge badge-size">Active</span>
                     )}

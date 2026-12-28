@@ -8,7 +8,12 @@ ensureMonacoConfigured();
  * Thin wrapper around Monaco Editor configured for JavaScript + VS Code dark theme.
  * Supports highlighting an active line in coral during Phase 3 Dry Run.
  */
-export default function CodeEditor({ value, onChange, highlightedLine = null }) {
+export default function CodeEditor({
+  value,
+  onChange,
+  language = 'javascript',
+  highlightedLine = null,
+}) {
   const editorRef = useRef(null);
   const decorationsRef = useRef(null);
   const [editorMounted, setEditorMounted] = useState(false);
@@ -58,6 +63,7 @@ export default function CodeEditor({ value, onChange, highlightedLine = null }) 
     <div className="editor-mount">
       <Editor
         height="100%"
+        language={language}
         defaultLanguage="javascript"
         theme="vs-dark"
         value={value}

@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Java TeaVM Compiler Sandbox</title>
+  </head>
+  <body>
+    <script>
+      /**
+       * Opaque-origin (sandbox="allow-scripts", NO allow-same-origin) iframe
+       * with CSP `connect-src 'none'` dedicated ONLY to compiling Java -> WebAssembly GC
+       * bytes using self-hosted teavm-javac.
+       *
+       * Caching architecture (preserves strict opaque sandbox):
+       * - Parent page fetches & caches `/teavm-assets/*` in Cache API (persists across
+       *   page reloads!) and transfers the raw ArrayBuffers via postMessage.
+       * - This iframe NEVER touches network, localStorage, cookies, IndexedDB, or Cache API.
+       * - Never executes user code — execution runs in air-gapped `/java-exec-sandbox.html`.
+       */
+      (function () {
+        'use strict';
+
+        let worker = null;
+        let workerReady = false;
+        let workerBusy = false;
+        let currentPending = null;
+
+        const COMPILER_WORKER_SOURCE = `
+          'use strict';
+
+          let compiler = null;
+          let runtimeJsText = '';
+
+          function instantiateRuntimeModule(srcText) {
+            const text = String(srcText || '');
+            const idx = text.lastIndexOf('export');
+            const body =
+              idx >= 0
+                ? text.slice(0, idx) + 'return { load: s, defaults: y, wrapImport: t };'
+                : text;
+            return new Function(body)();
+          }
+
+          self.onmessage = async (event) => {
+            const msg = event.data || {};
+
+            if (msg.type === 'init') {
+              if (compiler) {
+                self.postMessage({ type: 'inited', ok: true });
+                return;
+              }
+              try {
+                const buffers = msg.buffers || {};
+                const rtBuf = buffers['compiler.wasm-runtime.js'];
+                const wasmBuf = buffers['compiler.wasm'];
+                const sdkBuf = buffers['compile-classlib-teavm.bin'];
+                const classlibBuf = buffers['runtime-classlib-teavm.bin'];
+                if (!rtBuf || !wasmBuf || !sdkBuf || !classlibBuf) {
+                  throw new Error('Missing one or more TeaVM compiler assets.');
+                }
+
+                runtimeJsText = new TextDecoder('utf-8').decode(new Uint8Array(rtBuf));
+                const rtMod = instantiateRuntimeModule(runtimeJsText);
+                const teavm = await rtMod.load(new Uint8Array(wasmBuf));
+                const c = teavm.exports.createCompiler();
+                c.setSdk(new Int8Array(sdkBuf));
+                c.setTeaVMClasslib(new Int8Array(classlibBuf));
+                compiler = c;
+                self.postMessage({ type: 'inited', ok: true });
+              } catch (err) {
+                compiler = null;
+                self.postMessage({
+                  type: 'inited',
+                  ok: false,
+                  error: (err && err.message) || String(err),
+                });
+              }
+              return;
+            }
+
+            if (msg.type === 'compile') {
+              const { runId, files = [], mainClass = 'Main' } = msg;
+              const startedAt = performance.now();
+              const diagnostics = [];
+              let reg = null;
+              try {
+                if (!compiler) {
+                  throw new Error('Java TeaVM compiler is not initialized.');
+                }
+                reg = compiler.onDiagnostic((d) => {
+                  const sev = String(d.severity || '').toLowerCase();
+                  if (sev === 'warning' || sev === 'other') return;
+                  diagnostics.push(
+                    '[' +
+                      d.type +
+                      ' ' +
+                      d.severity +
+                      '] ' +
+                      (d.fileName ? d.fileName + ':' + d.lineNumber + ' ' : '') +
+                      d.message
+                  );
+                });
+
+                compiler.clearSourceFiles();
+                compiler.clearOutputFiles();
+                for (let i = 0; i < files.length; i++) {
+                  const f = files[i];
+                  compiler.addSourceFile(f.fileName, f.source);
+                }
+
+                const javacOk = compiler.compile();
+                if (!javacOk) {
+                  self.postMessage({
+                    type: 'done',
+                    runId,
+                    ok: false,
+                    stage: 'javac',
+                    compileMs: Math.round(performance.now() - startedAt),
+                    errors: diagnostics.length ? diagnostics : ['Java compilation failed.'],
+                  });
+                  return;
+                }
+
+                const detectedMains = compiler.detectMainClasses();
+                const targetMain =
+                  mainClass || (detectedMains && detectedMains[0]) || 'Main';
+                const genOk = await compiler.generateWebAssembly({
+                  outputName: 'app',
+                  mainClass: targetMain,
+                  strictMode: true,
+                  obfuscated: true,
+                  assertionsRemoved: false,
+                  asyncEnabled: false,
+                });
+                const compileMs = Math.round(performance.now() - startedAt);
+
+                if (!genOk) {
+                  self.postMessage({
+                    type: 'done',
+                    runId,
+                    ok: false,
+                    stage: 'teavm',
+                    compileMs,
+                    errors: diagnostics.length
+                      ? diagnostics
+                      : ['TeaVM WebAssembly generation failed (check for unsupported Java APIs).'],
+                  });
+                  return;
+                }
+
+                const rawInt8 = compiler.getWebAssemblyOutputFile('app.wasm');
+                if (!rawInt8) {
+                  self.postMessage({
+                    type: 'done',
+                    runId,
+                    ok: false,
+                    stage: 'teavm',
+                    compileMs,
+                    errors: ['app.wasm was not produced by TeaVM.'],
+                  });
+                  return;
+                }
+
+                const wasmBytes = new Uint8Array(
+                  rawInt8.buffer.slice(
+                    rawInt8.byteOffset,
+                    rawInt8.byteOffset + rawInt8.byteLength
+                  )
+                );
+                self.postMessage(
+                  {
+                    type: 'done',
+                    runId,
+                    ok: true,
+                    compileMs,
+                    wasmBytes,
+                    runtimeJsText,
+                  },
+                  [wasmBytes.buffer]
+                );
+              } catch (err) {
+                self.postMessage({
+                  type: 'done',
+                  runId,
+                  ok: false,
+                  compileMs: Math.round(performance.now() - startedAt),
+                  errors: diagnostics.length
+                    ? diagnostics
+                    : [(err && err.message) || String(err)],
+                });
+              } finally {
+                if (reg && typeof reg.destroy === 'function') {
+                  try {
+                    reg.destroy();
+                  } catch (_) {}
+                }
+              }
+            }
+          };
+        `;
+
+        function resetWorker() {
+          if (worker) {
+            try {
+              worker.terminate();
+            } catch (_) {}
+          }
+          worker = null;
+          workerReady = false;
+          workerBusy = false;
+        }
+
+        function spawnWorker() {
+          resetWorker();
+          const blob = new Blob([COMPILER_WORKER_SOURCE], {
+            type: 'application/javascript',
+          });
+          const url = URL.createObjectURL(blob);
+          worker = new Worker(url);
+          URL.revokeObjectURL(url);
+
+          worker.onmessage = (ev) => {
+            const d = ev.data || {};
+            if (d.type === 'inited') {
+              workerReady = Boolean(d.ok);
+              if (!d.ok) resetWorker();
+              window.parent.postMessage(
+                { type: 'java-compile:inited', ok: Boolean(d.ok), error: d.error || '' },
+                '*'
+              );
+              return;
+            }
+            if (d.type === 'done' && currentPending && d.runId === currentPending.runId) {
+              const p = currentPending;
+              currentPending = null;
+              workerBusy = false;
+              clearTimeout(p.timer);
+              const transfer =
+                d.wasmBytes instanceof Uint8Array ? [d.wasmBytes.buffer] : [];
+              window.parent.postMessage(
+                { type: 'java-compile:result', runId: d.runId, result: d },
+                '*',
+                transfer
+              );
+            }
+          };
+
+          worker.onerror = (ev) => {
+            const errMsg = ev.message || 'Java compiler worker crashed.';
+            if (currentPending) {
+              const p = currentPending;
+              currentPending = null;
+              clearTimeout(p.timer);
+              window.parent.postMessage(
+                {
+                  type: 'java-compile:result',
+                  runId: p.runId,
+                  result: { ok: false, errors: [errMsg] },
+                },
+                '*'
+              );
+            } else if (!workerReady) {
+              window.parent.postMessage(
+                { type: 'java-compile:inited', ok: false, error: errMsg },
+                '*'
+              );
+            }
+            resetWorker();
+          };
+          return worker;
+        }
+
+        window.addEventListener('message', (event) => {
+          if (event.source !== window.parent) return;
+          const data = event.data || {};
+
+          if (data.type === 'java-compile:init') {
+            if (worker && workerReady) {
+              window.parent.postMessage({ type: 'java-compile:inited', ok: true }, '*');
+              return;
+            }
+            const w = spawnWorker();
+            const transfer = Object.values(data.buffers || {}).filter(
+              (b) => b instanceof ArrayBuffer
+            );
+            w.postMessage({ type: 'init', buffers: data.buffers || {} }, transfer);
+            return;
+          }
+
+          if (data.type === 'java-compile:run') {
+            if (!worker || !workerReady) {
+              window.parent.postMessage(
+                {
+                  type: 'java-compile:result',
+                  runId: data.runId,
+                  result: {
+                    ok: false,
+                    needsInit: true,
+                    errors: ['Java compiler needs re-initialization.'],
+                  },
+                },
+                '*'
+              );
+              return;
+            }
+            if (workerBusy) {
+              window.parent.postMessage(
+                {
+                  type: 'java-compile:result',
+                  runId: data.runId,
+                  result: { ok: false, errors: ['Java compiler is busy with another request.'] },
+                },
+                '*'
+              );
+              return;
+            }
+
+            workerBusy = true;
+            const timeoutMs = Number(data.timeoutMs || 35000);
+            const timer = setTimeout(() => {
+              if (!currentPending || currentPending.runId !== data.runId) return;
+              currentPending = null;
+              resetWorker();
+              window.parent.postMessage(
+                {
+                  type: 'java-compile:result',
+                  runId: data.runId,
+                  result: {
+                    ok: false,
+                    timedOut: true,
+                    errors: [
+                      'Java compilation timed out (' +
+                        timeoutMs / 1000 +
+                        's) and the compiler worker was reset.',
+                    ],
+                  },
+                },
+                '*'
+              );
+            }, timeoutMs);
+
+            currentPending = { runId: data.runId, timer };
+            worker.postMessage({
+              type: 'compile',
+              runId: data.runId,
+              files: data.files || [],
+              mainClass: data.mainClass || 'Main',
+            });
+          }
+        });
+
+        window.parent.postMessage({ type: 'java-compile:ready' }, '*');
+      })();
+    </script>
+  </body>
+</html>

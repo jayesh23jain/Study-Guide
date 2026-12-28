@@ -6,6 +6,8 @@ import mongoose from 'mongoose';
  * on Save, Submit, and Dry run. Clicking "Start Fresh" archives the previous
  * active attempt (`isActive: false`) and creates a new active attempt.
  */
+export const ATTEMPT_LANGUAGES = ['javascript', 'cpp', 'java'];
+
 const attemptSchema = new mongoose.Schema(
   {
     user: {
@@ -20,15 +22,25 @@ const attemptSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
+    language: {
+      type: String,
+      enum: ATTEMPT_LANGUAGES,
+      default: 'javascript',
+    },
     code: {
       type: String,
       default: '',
     },
-    // Snapshot of the user's code that actually passed all full tests.
-    // Phase 8 explains and dry-runs THIS code (never unsubmitted editor code).
+    // Snapshot of the user's code (and language) that actually passed all full tests.
+    // Phase 8 explains THIS code (never unsubmitted editor code).
     passedCode: {
       type: String,
       default: '',
+    },
+    passedLanguage: {
+      type: String,
+      enum: ATTEMPT_LANGUAGES,
+      default: 'javascript',
     },
     // Once "passed" is reached on full tests, server rules keep it "passed"
     // even if a later Submit fails. "Examples only" submits never become "passed".

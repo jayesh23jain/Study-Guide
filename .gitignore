@@ -6,8 +6,12 @@ node_modules/
 .env.*
 !.env.example
 
-# Build outputs
+# Build outputs & self-hosted compiler binaries (copied at build time, never committed)
 client/dist/
+client/.cache/
+client/public/clang-assets/
+client/public/teavm-assets/
+prototype/
 
 # Logs
 *.log

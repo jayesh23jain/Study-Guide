@@ -26,6 +26,25 @@ import {
   runCodeInWorker,
   runSeedTestInWorker,
 } from '../utils/runInWorker.js';
+import {
+  compileCppSolution,
+  ensureCppCompilerReady,
+  isCppCompilerReady,
+  runCompiledCppTest,
+} from '../utils/cppRunner.js';
+import {
+  compileJavaSolution,
+  ensureJavaCompilerReady,
+  isJavaCompilerReady,
+  runCompiledJavaTest,
+} from '../utils/javaRunner.js';
+import {
+  SUPPORTED_LANGUAGES,
+  getFileNameForLanguage,
+  getLanguageMeta,
+  getStarterCodeForLanguage,
+  normalizeLanguage,
+} from '../utils/languages.js';
 import { areOutputsEqual } from '../utils/compareOutputs.js';
 
 function formatValue(val) {
@@ -100,6 +119,9 @@ export default function StudyRoomPage() {
   const flushLocalUpdatesRef = useRef(null);
 
   // Local Web Worker runner state (never modifies solo attempts!)
+  const [language, setLanguage] = useState('javascript');
+  const [compilerStatus, setCompilerStatus] = useState(null);
+  const [runningMessage, setRunningMessage] = useState('');
   const [rawInputs, setRawInputs] = useState({});
   const [freeformArgsText, setFreeformArgsText] = useState('');
   const [bottomTab, setBottomTab] = useState('input');
@@ -160,6 +182,13 @@ export default function StudyRoomPage() {
 
         setRoom(data.room);
         setProblem(data.problem);
+        const roomLang = normalizeLanguage(data.room?.language);
+        setLanguage(roomLang);
+        if (roomLang === 'cpp' && !isCppCompilerReady()) {
+          ensureCppCompilerReady({
+            onProgress: (info) => setCompilerStatus(info),
+          }).catch(() => {});
+        }
         setRawInputs(buildInitialParamInputs(data.problem));
         setFreeformArgsText('');
         activeRoomCodeRef.current = data.room.roomCode;
@@ -299,6 +328,19 @@ export default function StudyRoomPage() {
             }
           : prev
       );
+      if (payload.language) {
+        const syncedLang = normalizeLanguage(payload.language);
+        setLanguage(syncedLang);
+        if (syncedLang === 'cpp' && !isCppCompilerReady()) {
+          ensureCppCompilerReady({
+            onProgress: (info) => setCompilerStatus(info),
+          }).catch(() => {});
+        } else if (syncedLang === 'java' && !isJavaCompilerReady()) {
+          ensureJavaCompilerReady({
+            onProgress: (info) => setCompilerStatus(info),
+          }).catch(() => {});
+        }
+      }
       if (payload.notepadOpen) {
         setNotepadOpen(true);
       }
@@ -368,6 +410,21 @@ export default function StudyRoomPage() {
         setNotepadNotice(`${byName} opened the shared notepad`);
       } else {
         setNotepadNotice(`${byName} hid the shared notepad`);
+      }
+    });
+
+    socket.on('room:language', ({ language: nextLang, byName }) => {
+      const normalized = normalizeLanguage(nextLang);
+      setLanguage(normalized);
+      setHostNotice(`${byName} switched language to ${getLanguageMeta(normalized).label}`);
+      if (normalized === 'cpp' && !isCppCompilerReady()) {
+        ensureCppCompilerReady({
+          onProgress: (info) => setCompilerStatus(info),
+        }).catch(() => {});
+      } else if (normalized === 'java' && !isJavaCompilerReady()) {
+        ensureJavaCompilerReady({
+          onProgress: (info) => setCompilerStatus(info),
+        }).catch(() => {});
       }
     });
 
@@ -612,6 +669,60 @@ export default function StudyRoomPage() {
     }
   }
 
+  function handleLanguageChange(nextLangRaw) {
+    const nextLang = normalizeLanguage(nextLangRaw);
+    if (nextLang === language || !problem) return;
+
+    const prevStarter = getStarterCodeForLanguage(problem, language).trim();
+    const nextStarter = getStarterCodeForLanguage(problem, nextLang);
+    const currentText = String(latestCodeRef.current || '').trim();
+
+    // If editor is still empty or untouched starter code, swap cleanly to the new language's starter
+    if (
+      collabSession?.ydoc &&
+      (!currentText || currentText === prevStarter)
+    ) {
+      const yCode = collabSession.ydoc.getText('code');
+      collabSession.ydoc.transact(() => {
+        if (yCode.length > 0) yCode.delete(0, yCode.length);
+        yCode.insert(0, nextStarter.replace(/\r\n|\r/g, '\n'));
+      });
+    }
+
+    setLanguage(nextLang);
+    setRunResult(null);
+    setSubmitResult(null);
+    if (socketRef.current?.connected) {
+      socketRef.current.emit('room:language', {
+        roomCode: activeRoomCodeRef.current,
+        language: nextLang,
+      });
+    }
+    if (nextLang === 'cpp') {
+      ensureCppCompilerReady({
+        onProgress: (info) => setCompilerStatus(info),
+      }).catch((err) => {
+        setCompilerStatus({
+          phase: 'error',
+          percent: 0,
+          message: err.message || 'Failed to load C++ compiler.',
+        });
+      });
+    } else if (nextLang === 'java') {
+      ensureJavaCompilerReady({
+        onProgress: (info) => setCompilerStatus(info),
+      }).catch((err) => {
+        setCompilerStatus({
+          phase: 'error',
+          percent: 0,
+          message: err.message || 'Failed to load Java compiler.',
+        });
+      });
+    } else {
+      setCompilerStatus(null);
+    }
+  }
+
   /**
    * Run shared code in browser Web Worker (3s timeout).
    * Broadcasts status to partner; NEVER updates either user's solo Attempt.
@@ -628,6 +739,11 @@ export default function StudyRoomPage() {
     const args = hasTypedParams
       ? problem.params.map((p) => parsedParams[p.name].value)
       : freeformParsed.args;
+    const inputObj = hasTypedParams
+      ? Object.fromEntries(
+          problem.params.map((p) => [p.name, parsedParams[p.name].value])
+        )
+      : null;
     const inputDisplay = hasTypedParams
       ? problem.params
           .map((p) => `${p.name} = ${formatValue(parsedParams[p.name].value)}`)
@@ -637,10 +753,175 @@ export default function StudyRoomPage() {
         : '(no arguments)';
 
     setRunning(true);
+    setRunningMessage('');
     setActiveMode('run');
     setBottomTab('result');
     setMobilePane('results');
-    emitRunStatus({ mode: 'run', state: 'running', summary: 'Running custom input...' });
+    emitRunStatus({
+      mode: 'run',
+      state: 'running',
+      summary: `Running ${getLanguageMeta(language).shortLabel} custom input...`,
+    });
+
+    if (language === 'cpp' || language === 'java') {
+      const isJava = language === 'java';
+      const langShort = isJava ? 'Java' : 'C++';
+      const compileLabel = isJava
+        ? 'Compiling Java (TeaVM)...'
+        : 'Compiling C++ (gnu++23)...';
+
+      let hasExpected = false;
+      let expectedVal = undefined;
+      if (inputObj && (problem.examples || []).length > 0) {
+        const matchedExample = problem.examples.find((ex) =>
+          areOutputsEqual(ex.input, inputObj, false)
+        );
+        if (matchedExample && matchedExample.expected !== undefined) {
+          hasExpected = true;
+          expectedVal = matchedExample.expected;
+        }
+      }
+      if (!hasExpected && problem.referenceSolution && hasTypedParams) {
+        const refExec = await runCodeInWorker({
+          code: problem.referenceSolution,
+          functionName: problem.functionName,
+          args,
+          params: problem.params || [],
+          returnType: problem.returnType || '',
+        });
+        if (refExec.status === 'ok') {
+          hasExpected = true;
+          expectedVal = refExec.result;
+        }
+      }
+
+      const compiled = isJava
+        ? await compileJavaSolution({
+            code,
+            problem,
+            extraCases: inputObj
+              ? [{ input: inputObj, ...(hasExpected ? { expected: expectedVal } : {}) }]
+              : [],
+            onProgress: (info) => {
+              setCompilerStatus(info);
+              setRunningMessage(info.message || compileLabel);
+            },
+          })
+        : await compileCppSolution({
+            code,
+            problem,
+            extraCases: inputObj
+              ? [{ input: inputObj, ...(hasExpected ? { expected: expectedVal } : {}) }]
+              : [],
+            onProgress: (info) => {
+              setCompilerStatus(info);
+              setRunningMessage(info.message || compileLabel);
+            },
+          });
+      if (!compiled.ok) {
+        setRunResult({
+          status: 'error',
+          errorName: compiled.timedOut ? 'CompileTimeout' : 'CompileError',
+          error: compiled.error,
+          logs: [],
+          runtimeMs: 0,
+          compileMs: compiled.compileMs,
+          inputDisplay,
+          hasExpected: false,
+        });
+        setRunning(false);
+        setRunningMessage('');
+        emitRunStatus({
+          mode: 'run',
+          state: 'error',
+          summary: `${langShort} compile error`,
+        });
+        return;
+      }
+
+      setRunningMessage(`Running ${langShort} in sandbox (3s timeout)...`);
+      const compiledExec = isJava
+        ? await runCompiledJavaTest({
+            wasmBytes: compiled.wasmBytes,
+            runtimeJsText: compiled.runtimeJsText,
+            params: problem.params || [],
+            args,
+            expected: hasExpected ? expectedVal : undefined,
+            hasExpected,
+          })
+        : await runCompiledCppTest({
+            wasmBytes: compiled.wasmBytes,
+            params: problem.params || [],
+            args,
+            expected: hasExpected ? expectedVal : undefined,
+          });
+      setRunning(false);
+      setRunningMessage('');
+
+      if (compiledExec.status !== 'ok') {
+        setRunResult({
+          ...compiledExec,
+          compileMs: compiled.compileMs,
+          inputDisplay,
+          hasExpected: false,
+        });
+        emitRunStatus({
+          mode: 'run',
+          state: compiledExec.status === 'timeout' ? 'timeout' : 'error',
+          runtimeMs: compiledExec.runtimeMs,
+          summary:
+            compiledExec.status === 'timeout'
+              ? `${langShort} Run hit Time Limit Exceeded (3s)`
+              : `${langShort} Run error: ${compiledExec.error || 'Runtime error'}`,
+        });
+        return;
+      }
+
+      if (hasExpected) {
+        const passed = areOutputsEqual(
+          compiledExec.result,
+          expectedVal,
+          problem.anyOrder
+        );
+        setRunResult({
+          status: 'ok',
+          actual: compiledExec.result,
+          expected: expectedVal,
+          hasExpected: true,
+          passed,
+          logs: compiledExec.logs,
+          runtimeMs: compiledExec.runtimeMs,
+          compileMs: compiled.compileMs,
+          inputDisplay,
+        });
+        emitRunStatus({
+          mode: 'run',
+          state: passed ? 'passed' : 'failed',
+          runtimeMs: compiledExec.runtimeMs,
+          summary: passed
+            ? `${langShort} Run passed (${compiledExec.runtimeMs}ms)`
+            : `${langShort} Run output differed from expected`,
+        });
+        return;
+      }
+
+      setRunResult({
+        status: 'ok',
+        actual: compiledExec.result,
+        hasExpected: false,
+        logs: compiledExec.logs,
+        runtimeMs: compiledExec.runtimeMs,
+        compileMs: compiled.compileMs,
+        inputDisplay,
+      });
+      emitRunStatus({
+        mode: 'run',
+        state: 'passed',
+        runtimeMs: compiledExec.runtimeMs,
+        summary: `${langShort} Run finished (${compiledExec.runtimeMs}ms)`,
+      });
+      return;
+    }
 
     const userExec = await runCodeInWorker({
       code,
@@ -739,6 +1020,221 @@ export default function StudyRoomPage() {
 
     const code = latestCodeRef.current;
     const cases = [];
+    let submitCompileMs = undefined;
+
+    if (language === 'cpp' || language === 'java') {
+      const isJava = language === 'java';
+      const langShort = isJava ? 'Java' : 'C++';
+      const compileLabel = isJava
+        ? 'Compiling Java (TeaVM)...'
+        : 'Compiling C++ (gnu++23)...';
+
+      const preparedSeeds = [];
+      const extraCases = [];
+      for (const seedTest of seedTests) {
+        const refExec = await runSeedTestInWorker({
+          code: problem.referenceSolution,
+          functionName: problem.functionName,
+          seedTest,
+          inputGenerator: problem.inputGenerator,
+          params: problem.params,
+          returnType: problem.returnType || '',
+          constraints: problem.constraints,
+          statement: problem.statement || '',
+          returnSeedArgs: true,
+        });
+        preparedSeeds.push({ seedTest, refExec });
+        if (refExec.status === 'ok' && Array.isArray(refExec.traceArgs)) {
+          extraCases.push({
+            input: Object.fromEntries(
+              (problem.params || []).map((p, idx) => [p.name, refExec.traceArgs[idx]])
+            ),
+            expected: refExec.result,
+          });
+        }
+      }
+
+      const compiled = isJava
+        ? await compileJavaSolution({
+            code,
+            problem,
+            extraCases,
+            onProgress: (info) => {
+              setCompilerStatus(info);
+              setRunningMessage(info.message || compileLabel);
+            },
+          })
+        : await compileCppSolution({
+            code,
+            problem,
+            extraCases,
+            onProgress: (info) => {
+              setCompilerStatus(info);
+              setRunningMessage(info.message || compileLabel);
+            },
+          });
+      if (!compiled.ok) {
+        setSubmitResult({
+          noTests: false,
+          compileError: compiled.error,
+          compileMs: compiled.compileMs,
+          passedCount: 0,
+          totalCount: totalExpected,
+          allPassed: false,
+          cases: [],
+        });
+        setRunning(false);
+        setRunningMessage('');
+        emitRunStatus({
+          mode: 'submit',
+          state: 'error',
+          summary: `${langShort} Submit compile error`,
+        });
+        return;
+      }
+
+      submitCompileMs = compiled.compileMs;
+      for (let i = 0; i < storedTests.length; i++) {
+        const test = storedTests[i];
+        const args = (problem.params || []).map((p) => test.input?.[p.name]);
+        const inputDisplay = (problem.params || [])
+          .map((p) => `${p.name} = ${formatValue(test.input?.[p.name])}`)
+          .join(', ');
+        const label =
+          test.label || (test.isExample ? `Example ${i + 1}` : `Test ${i + 1}`);
+        setRunningMessage(`Running ${langShort} test ${i + 1} / ${totalExpected}...`);
+        const exec = isJava
+          ? await runCompiledJavaTest({
+              wasmBytes: compiled.wasmBytes,
+              runtimeJsText: compiled.runtimeJsText,
+              params: problem.params || [],
+              args,
+              expected: test.expected,
+              hasExpected: true,
+            })
+          : await runCompiledCppTest({
+              wasmBytes: compiled.wasmBytes,
+              params: problem.params || [],
+              args,
+              expected: test.expected,
+            });
+        if (exec.status !== 'ok') {
+          cases.push({
+            label,
+            sizeSummary: test.sizeSummary || '',
+            isLargeSeed: false,
+            status: exec.status,
+            passed: false,
+            error: exec.error,
+            errorName: exec.errorName,
+            logs: exec.logs,
+            runtimeMs: exec.runtimeMs,
+            expected: test.expected,
+            inputDisplay,
+          });
+        } else {
+          const passed = areOutputsEqual(exec.result, test.expected, problem.anyOrder);
+          cases.push({
+            label,
+            sizeSummary: test.sizeSummary || '',
+            isLargeSeed: false,
+            status: 'ok',
+            passed,
+            actual: exec.result,
+            expected: test.expected,
+            logs: exec.logs,
+            runtimeMs: exec.runtimeMs,
+            inputDisplay,
+          });
+        }
+      }
+
+      for (const { seedTest, refExec } of preparedSeeds) {
+        if (refExec.status !== 'ok' || !Array.isArray(refExec.traceArgs)) {
+          cases.push({
+            label: seedTest.label,
+            sizeSummary: seedTest.sizeSummary,
+            isLargeSeed: true,
+            status: 'error',
+            passed: false,
+            error: refExec.error || 'Could not generate seed input',
+            logs: [],
+            runtimeMs: 0,
+            inputDisplay: `Seed #${seedTest.seed}`,
+          });
+          continue;
+        }
+        const userExec = isJava
+          ? await runCompiledJavaTest({
+              wasmBytes: compiled.wasmBytes,
+              runtimeJsText: compiled.runtimeJsText,
+              params: problem.params || [],
+              args: refExec.traceArgs,
+              expected: refExec.result,
+              hasExpected: true,
+            })
+          : await runCompiledCppTest({
+              wasmBytes: compiled.wasmBytes,
+              params: problem.params || [],
+              args: refExec.traceArgs,
+              expected: refExec.result,
+            });
+        const inputDisplay = refExec.inputDisplay || `Seed #${seedTest.seed}`;
+        if (userExec.status !== 'ok') {
+          cases.push({
+            label: seedTest.label,
+            sizeSummary: refExec.sizeSummary || seedTest.sizeSummary,
+            isLargeSeed: true,
+            status: userExec.status,
+            passed: false,
+            error: userExec.error,
+            errorName: userExec.errorName,
+            logs: userExec.logs,
+            runtimeMs: userExec.runtimeMs,
+            expected: refExec.result,
+            inputDisplay,
+          });
+        } else {
+          const passed = areOutputsEqual(userExec.result, refExec.result, problem.anyOrder);
+          cases.push({
+            label: seedTest.label,
+            sizeSummary: refExec.sizeSummary || seedTest.sizeSummary,
+            isLargeSeed: true,
+            status: 'ok',
+            passed,
+            actual: userExec.result,
+            expected: refExec.result,
+            logs: userExec.logs,
+            runtimeMs: userExec.runtimeMs,
+            inputDisplay,
+          });
+        }
+      }
+
+      const passedCount = cases.filter((c) => c.passed).length;
+      const allPassed = passedCount === cases.length;
+      const hadTimeout = cases.some((c) => c.status === 'timeout');
+      setSubmitResult({
+        noTests: false,
+        compileMs: submitCompileMs,
+        passedCount,
+        totalCount: cases.length,
+        allPassed,
+        cases,
+      });
+      setRunning(false);
+      setRunningMessage('');
+      emitRunStatus({
+        mode: 'submit',
+        state: allPassed ? 'passed' : hadTimeout ? 'timeout' : 'failed',
+        passedCount,
+        totalCount: cases.length,
+        summary: allPassed
+          ? `C++ Submit passed all ${cases.length}/${cases.length} tests`
+          : `C++ Submit: ${passedCount}/${cases.length} passed${hadTimeout ? ' (TLE)' : ''}`,
+      });
+      return;
+    }
 
     for (let i = 0; i < storedTests.length; i++) {
       const test = storedTests[i];
@@ -1238,11 +1734,20 @@ export default function StudyRoomPage() {
                 </button>
               )}
               <span className="editor-tab-dot" />
-              <span>
-                {problem.functionName
-                  ? `${problem.functionName}.js`
-                  : 'solution.js'}
-              </span>
+              <span>{getFileNameForLanguage(problem, language)}</span>
+              <select
+                className="lang-select"
+                aria-label="Study room language"
+                value={language}
+                disabled={running}
+                onChange={(e) => handleLanguageChange(e.target.value)}
+              >
+                {SUPPORTED_LANGUAGES.map((lang) => (
+                  <option key={lang.id} value={lang.id}>
+                    {lang.label}
+                  </option>
+                ))}
+              </select>
               {partnerRunStatus && (
                 <span
                   className={`partner-run-pill partner-run-${partnerRunStatus.state}`}
@@ -1295,10 +1800,37 @@ export default function StudyRoomPage() {
             />
           )}
 
+          {(language === 'cpp' || language === 'java') &&
+            compilerStatus &&
+            compilerStatus.phase !== 'ready' && (
+              <div
+                className={`compiler-status-bar ${
+                  compilerStatus.phase === 'error' ? 'error' : ''
+                }`}
+                role="status"
+              >
+                <span
+                  className={`status-dot ${
+                    compilerStatus.phase === 'error' ? 'err' : 'warn pulse-dot'
+                  }`}
+                />
+                <span>{compilerStatus.message}</span>
+                {compilerStatus.phase === 'downloading' && (
+                  <div className="compiler-progress-track">
+                    <div
+                      className="compiler-progress-fill"
+                      style={{ width: `${compilerStatus.percent || 0}%` }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
           <div className="editor-area">
             <CollaborativeEditor
               ydoc={collabSession.ydoc}
               awareness={collabSession.awareness}
+              language={getLanguageMeta(language).monacoLanguage}
               onCodeChange={handleCodeChange}
             />
           </div>
@@ -1355,6 +1887,7 @@ export default function StudyRoomPage() {
             ) : (
               <ResultPanel
                 running={running}
+                runningMessage={runningMessage}
                 runResult={runResult}
                 submitResult={submitResult}
                 activeMode={activeMode}

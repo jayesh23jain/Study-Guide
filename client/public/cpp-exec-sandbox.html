@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>C++ Air-Gapped Execution Sandbox</title>
+  </head>
+  <body>
+    <script>
+      /**
+       * Completely air-gapped opaque-origin execution iframe:
+       * - sandbox="allow-scripts" (NO allow-same-origin -> null origin, zero storage/cookies/JWT)
+       * - CSP: connect-src 'none', NO 'unsafe-eval' (ZERO network, ZERO JS eval)
+       * - Spawns a fresh locked-down Blob Worker per test case with a minimal WASI preview1
+       *   host (stdin, stdout, stderr, clock, random_get, proc_exit — NO filesystem, NO env, NO sockets).
+       * - Enforces the strict per-test 3s timeout via worker.terminate().
+       */
+      (function () {
+        'use strict';
+        const activeWorkers = new Map();
+
+        const EXEC_WORKER_SOURCE = `
+          'use strict';
+
+          let initialized = false;
+          self.onmessage = async function (event) {
+            if (initialized) return;
+            initialized = true;
+
+            const realPostMessage = self.postMessage.bind(self);
+            const { runId, wasmBytes, stdinText = '' } = event.data || {};
+
+            // Lock down network, storage, messaging, and worker APIs on self & prototype chain
+            const blocked = [
+              'postMessage', 'onmessage', 'onmessageerror', 'close', 'importScripts',
+              'fetch', 'XMLHttpRequest', 'WebSocket', 'EventSource',
+              'BroadcastChannel', 'MessageChannel', 'MessagePort',
+              'Worker', 'SharedWorker', 'indexedDB', 'caches',
+              'localStorage', 'sessionStorage', 'openDatabase',
+              'addEventListener', 'removeEventListener', 'dispatchEvent'
+            ];
+            let cur = self;
+            while (cur && cur !== Object.prototype) {
+              for (const name of blocked) {
+                try {
+                  Object.defineProperty(cur, name, {
+                    value: undefined, writable: false, configurable: false, enumerable: false
+                  });
+                } catch (_) {}
+              }
+              try { cur = Object.getPrototypeOf(cur); } catch (_) { break; }
+            }
+
+            const startedAt = performance.now();
+            const decoder = new TextDecoder('utf-8');
+            const encoder = new TextEncoder();
+            const stdinBytes = encoder.encode(String(stdinText || ''));
+            let stdinPos = 0;
+            const stdoutChunks = [];
+            const stderrChunks = [];
+            // Allow enough stdout for large serialized arrays (e.g. 100k ints) while capping runaway spam
+            const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+            let totalOutBytes = 0;
+
+            class ProcExit {
+              constructor(code) { this.code = code; }
+            }
+
+            let memory = null;
+            function dv() { return new DataView(memory.buffer); }
+            function u8() { return new Uint8Array(memory.buffer); }
+
+            const wasi = {
+              args_sizes_get(argcPtr, argvBufSizePtr) {
+                const v = dv();
+                v.setUint32(argcPtr, 1, true);
+                v.setUint32(argvBufSizePtr, 5, true);
+                return 0;
+              },
+              args_get(argvPtr, argvBufPtr) {
+                dv().setUint32(argvPtr, argvBufPtr, true);
+                u8().set([109, 97, 105, 110, 0], argvBufPtr);
+                return 0;
+              },
+              environ_sizes_get(countPtr, bufSizePtr) {
+                const v = dv();
+                v.setUint32(countPtr, 0, true);
+                v.setUint32(bufSizePtr, 0, true);
+                return 0;
+              },
+              environ_get() { return 0; },
+              clock_time_get(_id, _precision, timePtr) {
+                const ns = BigInt(Math.floor(performance.now() * 1e6));
+                dv().setBigUint64(timePtr, ns, true);
+                return 0;
+              },
+              clock_res_get(_id, resPtr) {
+                dv().setBigUint64(resPtr, 1000n, true);
+                return 0;
+              },
+              random_get(bufPtr, bufLen) {
+                const slice = u8().subarray(bufPtr, bufPtr + bufLen);
+                if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+                  crypto.getRandomValues(slice);
+                }
+                return 0;
+              },
+              fd_fdstat_get(fd, statPtr) {
+                if (fd !== 0 && fd !== 1 && fd !== 2) return 8; // EBADF
+                const v = dv();
+                v.setUint8(statPtr, 2); // CHARACTER_DEVICE
+                v.setUint16(statPtr + 2, 0, true);
+                v.setBigUint64(statPtr + 8, 0n, true);
+                v.setBigUint64(statPtr + 16, 0n, true);
+                return 0;
+              },
+              fd_fdstat_set_flags() { return 0; },
+              fd_prestat_get() { return 8; }, // Zero preopened directories (no filesystem)
+              fd_prestat_dir_name() { return 8; },
+              fd_close() { return 0; },
+              fd_seek() { return 70; }, // ESPIPE
+              fd_tell() { return 70; },
+              fd_read(fd, iovsPtr, iovsLen, nreadPtr) {
+                if (fd !== 0) return 8;
+                const v = dv();
+                const mem = u8();
+                let total = 0;
+                for (let i = 0; i < iovsLen; i++) {
+                  const ptr = v.getUint32(iovsPtr + i * 8, true);
+                  const len = v.getUint32(iovsPtr + i * 8 + 4, true);
+                  const avail = Math.min(len, stdinBytes.length - stdinPos);
+                  if (avail > 0) {
+                    mem.set(stdinBytes.subarray(stdinPos, stdinPos + avail), ptr);
+                    stdinPos += avail;
+                    total += avail;
+                  }
+                }
+                v.setUint32(nreadPtr, total, true);
+                return 0;
+              },
+              fd_write(fd, iovsPtr, iovsLen, nwrittenPtr) {
+                if (fd !== 1 && fd !== 2) return 8;
+                const v = dv();
+                const mem = u8();
+                let written = 0;
+                for (let i = 0; i < iovsLen; i++) {
+                  const ptr = v.getUint32(iovsPtr + i * 8, true);
+                  const len = v.getUint32(iovsPtr + i * 8 + 4, true);
+                  const chunk = mem.slice(ptr, ptr + len);
+                  if (totalOutBytes < MAX_OUTPUT_BYTES) {
+                    const text = decoder.decode(chunk, { stream: true });
+                    if (fd === 1) stdoutChunks.push(text);
+                    else stderrChunks.push(text);
+                    totalOutBytes += len;
+                  }
+                  written += len;
+                }
+                v.setUint32(nwrittenPtr, written, true);
+                return 0;
+              },
+              path_open() { return 63; },
+              path_filestat_get() { return 63; },
+              sock_accept() { return 58; },
+              sock_recv() { return 58; },
+              sock_send() { return 58; },
+              sock_shutdown() { return 58; },
+              poll_oneoff() { return 58; },
+              sched_yield() { return 0; },
+              proc_exit(code) { throw new ProcExit(code); }
+            };
+
+            try {
+              const mod = await WebAssembly.compile(wasmBytes);
+              const instance = await WebAssembly.instantiate(mod, {
+                wasi_snapshot_preview1: wasi,
+                wasi_unstable: wasi
+              });
+              memory = instance.exports.memory;
+              let exitCode = 0;
+              try {
+                if (typeof instance.exports._start === 'function') {
+                  instance.exports._start();
+                } else if (typeof instance.exports.main === 'function') {
+                  exitCode = instance.exports.main() | 0;
+                }
+              } catch (e) {
+                if (e instanceof ProcExit) {
+                  exitCode = e.code;
+                } else {
+                  throw e;
+                }
+              }
+              realPostMessage({
+                runId,
+                status: exitCode === 0 ? 'ok' : 'error',
+                exitCode,
+                errorName: exitCode === 0 ? '' : 'RuntimeError',
+                error: exitCode === 0 ? '' : (stderrChunks.join('').trim() || ('Program exited with code ' + exitCode)),
+                stdout: stdoutChunks.join(''),
+                stderr: stderrChunks.join(''),
+                runtimeMs: Math.round((performance.now() - startedAt) * 100) / 100
+              });
+            } catch (err) {
+              realPostMessage({
+                runId,
+                status: 'error',
+                errorName: (err && err.name) || 'RuntimeError',
+                error: stderrChunks.join('').trim() || (err && err.message) || String(err),
+                stdout: stdoutChunks.join(''),
+                stderr: stderrChunks.join(''),
+                runtimeMs: Math.round((performance.now() - startedAt) * 100) / 100
+              });
+            }
+          };
+        `;
+
+        window.addEventListener('message', (event) => {
+          if (event.source !== window.parent) return;
+          const data = event.data || {};
+          if (data.type !== 'cpp-exec:run') return;
+
+          const runId = data.runId;
+          const timeoutMs = Number(data.timeoutMs || 3000);
+          const blob = new Blob([EXEC_WORKER_SOURCE], {
+            type: 'application/javascript',
+          });
+          const url = URL.createObjectURL(blob);
+          const worker = new Worker(url);
+          URL.revokeObjectURL(url);
+
+          const timer = setTimeout(() => {
+            if (!activeWorkers.has(runId)) return;
+            activeWorkers.delete(runId);
+            worker.terminate();
+            window.parent.postMessage(
+              {
+                type: 'cpp-exec:result',
+                runId,
+                result: {
+                  status: 'timeout',
+                  errorName: 'TimeLimitExceeded',
+                  error:
+                    'Time Limit Exceeded (' +
+                    timeoutMs / 1000 +
+                    's) — your C++ solution was too slow or entered an infinite loop.',
+                  stdout: '',
+                  stderr: '',
+                  runtimeMs: timeoutMs,
+                },
+              },
+              '*'
+            );
+          }, timeoutMs);
+
+          activeWorkers.set(runId, { worker, timer });
+
+          worker.onmessage = (ev) => {
+            const entry = activeWorkers.get(runId);
+            if (!entry) return;
+            activeWorkers.delete(runId);
+            clearTimeout(entry.timer);
+            worker.terminate();
+            window.parent.postMessage(
+              { type: 'cpp-exec:result', runId, result: ev.data },
+              '*'
+            );
+          };
+
+          worker.onerror = (ev) => {
+            const entry = activeWorkers.get(runId);
+            if (!entry) return;
+            activeWorkers.delete(runId);
+            clearTimeout(entry.timer);
+            worker.terminate();
+            window.parent.postMessage(
+              {
+                type: 'cpp-exec:result',
+                runId,
+                result: {
+                  status: 'error',
+                  errorName: 'WorkerError',
+                  error: ev.message || 'C++ execution worker failed.',
+                  stdout: '',
+                  stderr: '',
+                  runtimeMs: 0,
+                },
+              },
+              '*'
+            );
+          };
+
+          const bytes = new Uint8Array(data.wasmBytes);
+          worker.postMessage(
+            { runId, wasmBytes: bytes, stdinText: data.stdinText || '' },
+            [bytes.buffer]
+          );
+        });
+
+        window.parent.postMessage({ type: 'cpp-exec:ready' }, '*');
+      })();
+    </script>
+  </body>
+</html>

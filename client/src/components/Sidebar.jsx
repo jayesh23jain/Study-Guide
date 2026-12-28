@@ -1,5 +1,16 @@
+import { useState } from 'react';
 import { NavLink, Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
+
+function LicenseIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="9" />
+      <line x1="12" y1="16" x2="12" y2="12" />
+      <line x1="12" y1="8" x2="12.01" y2="8" />
+    </svg>
+  );
+}
 
 function HomeIcon() {
   return (
@@ -106,6 +117,7 @@ function getInitials(name) {
 export default function Sidebar({ loading, health, error, onRecheckHealth }) {
   const { user, loading: authLoading, logout } = useAuth();
   const navigate = useNavigate();
+  const [licensesOpen, setLicensesOpen] = useState(false);
 
   let dotClass = 'warn';
   let statusTooltip = 'Checking server status...';
@@ -154,6 +166,18 @@ export default function Sidebar({ loading, health, error, onRecheckHealth }) {
       </div>
 
       <div className="sidebar-bottom">
+        <button
+          type="button"
+          className="sidebar-item"
+          data-tooltip="Open-source licenses"
+          title="Open-source licenses"
+          aria-label="Open-source licenses"
+          onClick={() => setLicensesOpen(true)}
+        >
+          <LicenseIcon />
+          <span className="sidebar-mobile-label">Licenses</span>
+        </button>
+
         <button
           type="button"
           className="sidebar-item sidebar-status-btn"
@@ -222,6 +246,59 @@ export default function Sidebar({ loading, health, error, onRecheckHealth }) {
             </>
           ))}
       </div>
+
+      {licensesOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Third-party open-source licenses"
+          onClick={() => setLicensesOpen(false)}
+        >
+          <div
+            className="panel license-modal-card"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="panel-header" style={{ marginBottom: 10 }}>
+              <h2 className="panel-title">Third-Party Licenses &amp; Notices</h2>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setLicensesOpen(false)}
+              >
+                Close
+              </button>
+            </div>
+            <p className="muted-text" style={{ marginTop: 0, fontSize: '0.84rem' }}>
+              Code compilation and execution run locally in your browser using
+              these open-source components (see <code>THIRD_PARTY_LICENSES.md</code>):
+            </p>
+            <ul className="license-list">
+              <li>
+                <strong>@live-codes/clang-wasm</strong> — MIT License
+              </li>
+              <li>
+                <strong>LLVM / Clang 22.1.8 &amp; LLD (WASM)</strong> — Apache-2.0 WITH LLVM-exception
+              </li>
+              <li>
+                <strong>memfs.wasm</strong> — Apache-2.0 WITH LLVM-exception + stb (Unlicense/MIT); modified from <code>binji/memfs.c</code> per Apache-2.0 §4(b)
+              </li>
+              <li>
+                <strong>libc++ &amp; wasi-libc sysroot</strong> — Apache-2.0 WITH LLVM-exception, MIT, BSD-2/3-Clause, CC0-1.0
+              </li>
+              <li>
+                <strong>@wasm-idle/llvm-core, @bjorn3/browser_wasi_shim, fflate</strong> — MIT / Apache-2.0
+              </li>
+              <li>
+                <strong>TeaVM &amp; teavm-javac (Java WASM)</strong> — Apache-2.0 (with OpenJDK <code>javac</code> under GPL-2.0 WITH Classpath-exception-2.0)
+              </li>
+              <li>
+                <strong>Monaco Editor, Babel Standalone, Yjs, React</strong> — MIT License
+              </li>
+            </ul>
+          </div>
+        </div>
+      )}
     </aside>
   );
 }

@@ -5,11 +5,13 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "prebuild": "node scripts/ensure-teavm-assets.mjs",
     "build": "vite build",
     "preview": "vite preview"
   },
   "dependencies": {
     "@babel/standalone": "^8.1.9",
+    "@live-codes/clang-wasm": "^0.3.0",
     "@monaco-editor/react": "^4.7.0",
     "monaco-editor": "^0.58.0",
     "react": "^19.0.0",

@@ -9,6 +9,15 @@ const MONACO_VS_SRC = path.resolve(
   __dirname,
   'node_modules/monaco-editor/min/vs'
 );
+const CLANG_PKG_SRC = path.resolve(
+  __dirname,
+  'node_modules/@live-codes/clang-wasm'
+);
+const TEAVM_CACHE_SRC = path.resolve(__dirname, '.cache/teavm-assets');
+const TEAVM_PROTO_SRC = path.resolve(
+  __dirname,
+  '../prototype/java-cpp-wasm/teavm-assets'
+);
 
 const MIME_BY_EXT = {
   '.js': 'application/javascript; charset=utf-8',
@@ -19,11 +28,46 @@ const MIME_BY_EXT = {
   '.svg': 'image/svg+xml',
   '.json': 'application/json; charset=utf-8',
   '.map': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.gz': 'application/octet-stream',
+  '.bin': 'application/octet-stream',
 };
 
 const DEV_SANDBOX_CSP = [
   "default-src 'none'",
   "script-src 'unsafe-inline' 'unsafe-eval' blob:",
+  'worker-src blob:',
+  "connect-src 'none'",
+  "frame-ancestors 'self'",
+].join('; ');
+
+const DEV_CPP_COMPILE_SANDBOX_CSP = [
+  "default-src 'none'",
+  "script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:",
+  'worker-src blob:',
+  "connect-src 'none'",
+  "frame-ancestors 'self'",
+].join('; ');
+
+const DEV_CPP_EXEC_SANDBOX_CSP = [
+  "default-src 'none'",
+  "script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:",
+  'worker-src blob:',
+  "connect-src 'none'",
+  "frame-ancestors 'self'",
+].join('; ');
+
+const DEV_JAVA_COMPILE_SANDBOX_CSP = [
+  "default-src 'none'",
+  "script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:",
+  'worker-src blob:',
+  "connect-src 'none'",
+  "frame-ancestors 'self'",
+].join('; ');
+
+const DEV_JAVA_EXEC_SANDBOX_CSP = [
+  "default-src 'none'",
+  "script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:",
   'worker-src blob:',
   "connect-src 'none'",
   "frame-ancestors 'self'",
@@ -95,6 +139,136 @@ function selfHostedMonacoPlugin() {
   };
 }
 
+/**
+ * Serves `@live-codes/clang-wasm` static compiler assets (toolchain bundle +
+ * clang.wasm.gz, lld.wasm.gz, memfs.wasm.gz, sysroot.tar.gz, manifest) from
+ * `/clang-assets/` during Vite dev and copies them into `client/dist/clang-assets/`
+ * during `vite build` (so Render's `npm run build` ships them without committing
+ * any compiler binaries to git).
+ */
+function selfHostedClangPlugin() {
+  let outDir = path.resolve(__dirname, 'dist');
+  const ASSETS_TO_COPY = [
+    ['dist/clang-wasm-toolchain.global.js', 'clang-wasm-toolchain.global.js'],
+    ['assets/runtime-manifest.v1.json', 'runtime-manifest.v1.json'],
+    ['assets/bin/memfs.wasm.gz', 'bin/memfs.wasm.gz'],
+    ['assets/bin/clang.wasm.gz', 'bin/clang.wasm.gz'],
+    ['assets/bin/lld.wasm.gz', 'bin/lld.wasm.gz'],
+    ['assets/bin/sysroot.tar.gz', 'bin/sysroot.tar.gz'],
+  ];
+
+  function resolveClangAsset(relUrl) {
+    const clean = decodeURIComponent(String(relUrl || '/').split('?')[0]).replace(
+      /^\/+/,
+      ''
+    );
+    const match = ASSETS_TO_COPY.find(([, destRel]) => destRel === clean);
+    if (!match) return null;
+    const full = path.resolve(CLANG_PKG_SRC, match[0]);
+    if (!full.startsWith(CLANG_PKG_SRC + path.sep)) return null;
+    return full;
+  }
+
+  return {
+    name: 'study-guide-self-hosted-clang',
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir);
+    },
+    configureServer(server) {
+      server.middlewares.use('/clang-assets', (req, res, next) => {
+        const target = resolveClangAsset(req.url);
+        if (!target || !fs.existsSync(target)) return next();
+        const ext = path.extname(target).toLowerCase();
+        res.setHeader(
+          'Content-Type',
+          MIME_BY_EXT[ext] || 'application/octet-stream'
+        );
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        fs.createReadStream(target).pipe(res);
+      });
+    },
+    closeBundle() {
+      const destRoot = path.join(outDir, 'clang-assets');
+      fs.rmSync(destRoot, { recursive: true, force: true });
+      for (const [srcRel, destRel] of ASSETS_TO_COPY) {
+        const srcFull = path.resolve(CLANG_PKG_SRC, srcRel);
+        if (!fs.existsSync(srcFull)) {
+          throw new Error(
+            `Clang WASM asset missing at ${srcFull}. Ensure @live-codes/clang-wasm is installed.`
+          );
+        }
+        const destFull = path.join(destRoot, destRel);
+        fs.mkdirSync(path.dirname(destFull), { recursive: true });
+        fs.copyFileSync(srcFull, destFull);
+      }
+    },
+  };
+}
+
+/**
+ * Serves self-hosted `teavm-javac` Java compiler assets from `/teavm-assets/`
+ * during Vite dev and copies them into `client/dist/teavm-assets/` during
+ * `vite build` (fetched into gitignored `client/.cache/teavm-assets/` by prebuild).
+ */
+function selfHostedTeavmPlugin() {
+  let outDir = path.resolve(__dirname, 'dist');
+  const TEAVM_FILES = [
+    'compiler.wasm-runtime.js',
+    'compiler.wasm',
+    'compile-classlib-teavm.bin',
+    'runtime-classlib-teavm.bin',
+  ];
+
+  function resolveTeavmFile(relUrl) {
+    const clean = decodeURIComponent(String(relUrl || '/').split('?')[0]).replace(
+      /^\/+/,
+      ''
+    );
+    if (!TEAVM_FILES.includes(clean)) return null;
+    const cached = path.join(TEAVM_CACHE_SRC, clean);
+    if (fs.existsSync(cached)) return cached;
+    const proto = path.join(TEAVM_PROTO_SRC, clean);
+    if (fs.existsSync(proto)) return proto;
+    return null;
+  }
+
+  return {
+    name: 'study-guide-self-hosted-teavm',
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir);
+    },
+    configureServer(server) {
+      server.middlewares.use('/teavm-assets', (req, res, next) => {
+        const target = resolveTeavmFile(req.url);
+        if (!target || !fs.existsSync(target)) return next();
+        const ext = path.extname(target).toLowerCase();
+        res.setHeader(
+          'Content-Type',
+          MIME_BY_EXT[ext] || 'application/octet-stream'
+        );
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        fs.createReadStream(target).pipe(res);
+      });
+    },
+    closeBundle() {
+      const destRoot = path.join(outDir, 'teavm-assets');
+      fs.rmSync(destRoot, { recursive: true, force: true });
+      fs.mkdirSync(destRoot, { recursive: true });
+      for (const fileName of TEAVM_FILES) {
+        const srcFull = resolveTeavmFile(fileName);
+        if (!srcFull) {
+          throw new Error(
+            `TeaVM asset missing (${fileName}). Run "node scripts/ensure-teavm-assets.mjs" inside client/.`
+          );
+        }
+        fs.copyFileSync(srcFull, path.join(destRoot, fileName));
+      }
+    },
+  };
+}
+
 function securityHeadersDevPlugin() {
   return {
     name: 'study-guide-security-headers',
@@ -117,6 +291,18 @@ function securityHeadersDevPlugin() {
         if (pathname === '/sandbox.html') {
           res.setHeader('X-Frame-Options', 'SAMEORIGIN');
           res.setHeader('Content-Security-Policy', DEV_SANDBOX_CSP);
+        } else if (pathname === '/cpp-compile-sandbox.html') {
+          res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+          res.setHeader('Content-Security-Policy', DEV_CPP_COMPILE_SANDBOX_CSP);
+        } else if (pathname === '/cpp-exec-sandbox.html') {
+          res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+          res.setHeader('Content-Security-Policy', DEV_CPP_EXEC_SANDBOX_CSP);
+        } else if (pathname === '/java-compile-sandbox.html') {
+          res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+          res.setHeader('Content-Security-Policy', DEV_JAVA_COMPILE_SANDBOX_CSP);
+        } else if (pathname === '/java-exec-sandbox.html') {
+          res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+          res.setHeader('Content-Security-Policy', DEV_JAVA_EXEC_SANDBOX_CSP);
         } else {
           res.setHeader('X-Frame-Options', 'DENY');
           res.setHeader('Content-Security-Policy', DEV_MAIN_CSP);
@@ -129,7 +315,13 @@ function securityHeadersDevPlugin() {
 }
 
 export default defineConfig({
-  plugins: [react(), selfHostedMonacoPlugin(), securityHeadersDevPlugin()],
+  plugins: [
+    react(),
+    selfHostedMonacoPlugin(),
+    selfHostedClangPlugin(),
+    selfHostedTeavmPlugin(),
+    securityHeadersDevPlugin(),
+  ],
   resolve: {
     alias: {
       // Allows y-monaco to bind directly to the self-hosted window.monaco instance
