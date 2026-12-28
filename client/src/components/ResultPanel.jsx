@@ -59,6 +59,7 @@ export default function ResultPanel({
   verificationStatus = 'verified',
   verificationNote = '',
   tierWarnings = [],
+  onDryRunFailedCase = null,
 }) {
   const [selectedCaseIndex, setSelectedCaseIndex] = useState(0);
   const isUnverified = verificationStatus === 'unverified';
@@ -204,6 +205,17 @@ export default function ResultPanel({
               <span className="muted-inline">
                 Runtime: {activeCase.runtimeMs} ms
               </span>
+
+              {!activeCase.passed && onDryRunFailedCase && (
+                <button
+                  type="button"
+                  className="btn-secondary stage-retry-btn"
+                  style={{ marginLeft: 'auto' }}
+                  onClick={() => onDryRunFailedCase(activeCase)}
+                >
+                  Dry run this test
+                </button>
+              )}
             </div>
 
             {activeCase.inputDisplay && (

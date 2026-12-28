@@ -11,6 +11,7 @@ import hintRoutes from './routes/hintRoutes.js';
 import explanationRoutes from './routes/explanationRoutes.js';
 import roomRoutes from './routes/roomRoutes.js';
 import aiRoutes from './routes/aiRoutes.js';
+import progressRoutes from './routes/progressRoutes.js';
 import { securityHeaders } from './middleware/securityHeaders.js';
 import { createCorsOriginChecker } from './utils/corsConfig.js';
 
@@ -55,6 +56,7 @@ app.use('/api/hints', hintRoutes);
 app.use('/api/explanations', explanationRoutes);
 app.use('/api/rooms', roomRoutes);
 app.use('/api/ai', aiRoutes);
+app.use('/api/progress', progressRoutes);
 
 // Always return JSON 404 for unknown /api/* routes (even when serving SPA static files)
 app.use('/api', (req, res) => {

@@ -1,11 +1,18 @@
 import mongoose from 'mongoose';
 import Attempt from '../models/Attempt.js';
 import Problem from '../models/Problem.js';
+import {
+  advanceReviewOnPassSafe,
+  recordDailyActivitySafe,
+  resolveLocalDateKey,
+  scheduleReviewOnStruggleSafe,
+} from '../utils/spacedRepetition.js';
 
 const ALLOWED_STATUSES = new Set(['in_progress', 'passed', 'failed']);
 const MAX_NOTES_LENGTH = 10000;
 const MAX_CODE_LENGTH = 100000;
 const MAX_DRY_RUN_INPUT_BYTES = 50000;
+const MAX_REVISION_KEY_LENGTH = 80;
 
 function userCanAccessProblem(problem, userId) {
   if (!problem) return false;
@@ -41,7 +48,13 @@ export async function saveAttempt(req, res, next) {
       easierOfferUnlocked,
       explanationViewed,
       examplesOnly = false,
+      revisionKey,
     } = req.body || {};
+
+    const cleanRevisionKey =
+      typeof revisionKey === 'string' && revisionKey.trim()
+        ? revisionKey.trim().slice(0, MAX_REVISION_KEY_LENGTH)
+        : null;
 
     const slug = String(problemSlug || '').toLowerCase().trim();
     if (!slug) {
@@ -76,21 +89,34 @@ export async function saveAttempt(req, res, next) {
       return res.status(404).json({ error: `Problem "${slug}" not found.` });
     }
 
-    // Locate target attempt: explicit attemptId (e.g. reopened from History) or active attempt
+    // Locate target attempt:
+    // - In revision mode (`cleanRevisionKey`), reuse the SINGLE attempt created for
+    //   this (user, problem, revisionKey) — never create duplicates on refresh or repeat saves.
+    //   If none exists yet for this revisionKey, archive the old active attempt so the
+    //   user's earlier code stays preserved in History, then create one revision attempt.
+    // - Otherwise, use explicit attemptId (reopened from History) or current active attempt.
     let attempt = null;
-    if (attemptId && mongoose.Types.ObjectId.isValid(attemptId)) {
+    if (cleanRevisionKey) {
       attempt = await Attempt.findOne({
-        _id: attemptId,
         user: req.user._id,
         problem: problem._id,
+        revisionKey: cleanRevisionKey,
       });
-    }
-    if (!attempt) {
-      attempt = await Attempt.findOne({
-        user: req.user._id,
-        problem: problem._id,
-        isActive: true,
-      }).sort({ updatedAt: -1 });
+    } else {
+      if (attemptId && mongoose.Types.ObjectId.isValid(attemptId)) {
+        attempt = await Attempt.findOne({
+          _id: attemptId,
+          user: req.user._id,
+          problem: problem._id,
+        });
+      }
+      if (!attempt) {
+        attempt = await Attempt.findOne({
+          user: req.user._id,
+          problem: problem._id,
+          isActive: true,
+        }).sort({ updatedAt: -1 });
+      }
     }
 
     let requestedStatus = ALLOWED_STATUSES.has(status) ? status : null;
@@ -126,8 +152,16 @@ export async function saveAttempt(req, res, next) {
       requestedStatus === 'passed' && typeof code === 'string' && code.trim().length > 0;
 
     if (!attempt) {
+      if (cleanRevisionKey) {
+        // Archive previous active attempt(s) without deleting old code from History
+        await Attempt.updateMany(
+          { user: req.user._id, problem: problem._id, isActive: true },
+          { $set: { isActive: false } }
+        );
+      }
+
       const hasNotesText = typeof notes === 'string' && notes.length > 0;
-      attempt = await Attempt.create({
+      const newAttemptFields = {
         user: req.user._id,
         problem: problem._id,
         code: typeof code === 'string' ? code : problem.starterCode || '',
@@ -143,8 +177,34 @@ export async function saveAttempt(req, res, next) {
         explanationViewed: Boolean(explanationViewed),
         explanation: null,
         isActive: true,
+        revisionKey: cleanRevisionKey,
         date: new Date(),
-      });
+      };
+
+      try {
+        attempt = await Attempt.create(newAttemptFields);
+      } catch (createErr) {
+        // Handle concurrent double-click race on the unique revisionKey index
+        if (cleanRevisionKey && createErr?.code === 11000) {
+          attempt = await Attempt.findOne({
+            user: req.user._id,
+            problem: problem._id,
+            revisionKey: cleanRevisionKey,
+          });
+          if (!attempt) throw createErr;
+          if (typeof code === 'string') attempt.code = code;
+          if (isFullPassNow) attempt.passedCode = code;
+          if (attempt.status !== 'passed' && requestedStatus) {
+            attempt.status = requestedStatus;
+          }
+          if (Number.isFinite(passedTests)) attempt.passedTests = passedTests;
+          if (Number.isFinite(totalTests)) attempt.totalTests = totalTests;
+          attempt.date = new Date();
+          await attempt.save();
+        } else {
+          throw createErr;
+        }
+      }
     } else {
       if (typeof code === 'string') attempt.code = code;
       if (isFullPassNow) {
@@ -171,9 +231,55 @@ export async function saveAttempt(req, res, next) {
       await attempt.save();
     }
 
+    // Non-fatal side effects: record today's local activity and update "Revise today".
+    // If either fails, Save/Submit still succeeds cleanly.
+    const todayDateKey = resolveLocalDateKey(req);
+    await recordDailyActivitySafe({
+      userId: req.user._id,
+      dateKey: todayDateKey,
+    });
+
+    let reviewUpdate = null;
+    if (!problem.isEasierProblem) {
+      if (requestedStatus === 'failed') {
+        const scheduled = await scheduleReviewOnStruggleSafe({
+          userId: req.user._id,
+          problemId: problem._id,
+          isEasierProblem: false,
+          trigger: 'failed_submit',
+          todayDateKey,
+        });
+        if (scheduled) {
+          reviewUpdate = {
+            action: 'scheduled',
+            stage: scheduled.stage,
+            dueDateKey: scheduled.dueDateKey,
+            status: scheduled.status,
+          };
+        }
+      } else if (requestedStatus === 'passed') {
+        const advanced = await advanceReviewOnPassSafe({
+          userId: req.user._id,
+          problemId: problem._id,
+          isEasierProblem: false,
+          todayDateKey,
+        });
+        if (advanced?.changed) {
+          reviewUpdate = {
+            action: advanced.completed ? 'completed' : 'advanced',
+            stage: advanced.nextStage,
+            nextIntervalDays: advanced.nextIntervalDays,
+            dueDateKey: advanced.review?.dueDateKey || null,
+            status: advanced.review?.status || (advanced.completed ? 'done' : 'active'),
+          };
+        }
+      }
+    }
+
     res.json({
       attempt,
       examplesOnlyDowngraded,
+      reviewUpdate,
     });
   } catch (error) {
     next(error);

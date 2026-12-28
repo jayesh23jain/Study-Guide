@@ -3,6 +3,11 @@ import Problem from '../models/Problem.js';
 import Attempt from '../models/Attempt.js';
 import { callGroqChat } from '../services/groqClient.js';
 import {
+  recordDailyActivitySafe,
+  resolveLocalDateKey,
+  scheduleReviewOnStruggleSafe,
+} from '../utils/spacedRepetition.js';
+import {
   getUserAiHelpQuota,
   refundUserAiHelpQuota,
   reserveUserAiHelpQuota,
@@ -434,6 +439,23 @@ export async function requestHint(req, res, next) {
       attempt.date = new Date();
       await attempt.save();
     }
+
+    // Non-fatal: using a hint adds/restarts the problem in "Revise today" (+1 day)
+    // and records today's local activity. Failures here never break hint delivery.
+    const todayDateKey = resolveLocalDateKey(req);
+    await Promise.all([
+      recordDailyActivitySafe({
+        userId: req.user._id,
+        dateKey: todayDateKey,
+      }),
+      scheduleReviewOnStruggleSafe({
+        userId: req.user._id,
+        problemId: problem._id,
+        isEasierProblem: Boolean(problem.isEasierProblem),
+        trigger: 'hint',
+        todayDateKey,
+      }),
+    ]);
 
     res.json({
       hint: hintEntry,

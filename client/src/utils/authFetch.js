@@ -7,6 +7,17 @@
 
 const TOKEN_STORAGE_KEY = 'study_guide_jwt';
 
+/**
+ * Returns the browser's current local calendar date as YYYY-MM-DD (never UTC).
+ */
+export function getLocalDateKey(now = new Date()) {
+  const d = now instanceof Date ? now : new Date(now);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
 let onSessionExpiredCallback = null;
 
 export function getStoredToken() {
@@ -47,6 +58,9 @@ export async function authFetch(url, options = {}) {
 
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
+  }
+  if (!headers.has('X-Local-Date')) {
+    headers.set('X-Local-Date', getLocalDateKey());
   }
 
   const response = await fetch(url, {

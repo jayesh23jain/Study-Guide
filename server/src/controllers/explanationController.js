@@ -3,6 +3,10 @@ import Problem from '../models/Problem.js';
 import Attempt from '../models/Attempt.js';
 import { callGroqChat, GroqServiceError } from '../services/groqClient.js';
 import {
+  recordDailyActivitySafe,
+  resolveLocalDateKey,
+} from '../utils/spacedRepetition.js';
+import {
   getUserAiHelpQuota,
   refundUserAiHelpQuota,
   reserveUserAiHelpQuota,
@@ -261,6 +265,11 @@ export async function requestExplanation(req, res, next) {
     attempt.explanationViewed = true;
     attempt.date = new Date();
     await attempt.save();
+
+    await recordDailyActivitySafe({
+      userId: req.user._id,
+      dateKey: resolveLocalDateKey(req),
+    });
 
     res.json({
       explanation: attempt.explanation,

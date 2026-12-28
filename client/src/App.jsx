@@ -14,6 +14,7 @@ const StudyRoomPage = lazy(() => import('./pages/StudyRoomPage.jsx'));
 const AddProblemPage = lazy(() => import('./pages/AddProblemPage.jsx'));
 const EditProblemPage = lazy(() => import('./pages/EditProblemPage.jsx'));
 const HistoryPage = lazy(() => import('./pages/HistoryPage.jsx'));
+const ProgressPage = lazy(() => import('./pages/ProgressPage.jsx'));
 const StudyLobbyPage = lazy(() => import('./pages/StudyLobbyPage.jsx'));
 
 function RouteLoadingFallback() {
@@ -40,6 +41,7 @@ export default function App() {
           <Route path="/problems/:slug/edit" element={<EditProblemPage />} />
           <Route path="/problems/:slug" element={<ProblemDetailPage />} />
           <Route path="/history" element={<HistoryPage />} />
+          <Route path="/progress" element={<ProgressPage />} />
           <Route path="/study" element={<StudyLobbyPage />} />
           <Route path="/study/:roomCode" element={<StudyRoomPage />} />
           <Route path="*" element={<NotFoundPage />} />

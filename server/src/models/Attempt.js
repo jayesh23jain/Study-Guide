@@ -141,6 +141,11 @@ const attemptSchema = new mongoose.Schema(
       default: true,
       index: true,
     },
+    // Stable key tying at most one revision attempt to a specific "Revise today" cycle
+    revisionKey: {
+      type: String,
+      default: null,
+    },
     date: {
       type: Date,
       default: Date.now,
@@ -153,6 +158,13 @@ attemptSchema.index({ user: 1, problem: 1, isActive: 1 });
 attemptSchema.index({ user: 1, date: -1 });
 attemptSchema.index({ user: 1, studyRoomCode: 1 });
 attemptSchema.index({ user: 1, status: 1, date: -1 });
+attemptSchema.index(
+  { user: 1, problem: 1, revisionKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { revisionKey: { $type: 'string' } },
+  }
+);
 
 const Attempt = mongoose.model('Attempt', attemptSchema);
 

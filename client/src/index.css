@@ -3365,3 +3365,241 @@ body,
   font-size: 1.05rem;
   color: var(--text-bright);
 }
+
+
+/* ---------- Dry Run Failed Submit Compare Card ---------- */
+.dry-test-compare-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  background: rgba(255, 107, 107, 0.06);
+  border: 1px solid rgba(255, 107, 107, 0.3);
+  border-radius: 8px;
+}
+
+.dry-test-compare-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.9rem;
+}
+
+.dry-test-compare-input {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* ---------- Revise Today & Revision Mode Banner ---------- */
+.revise-today-panel {
+  border-color: rgba(255, 107, 107, 0.35);
+}
+
+.revise-panel-heading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.revise-count-badge {
+  background: rgba(255, 107, 107, 0.18);
+  color: var(--accent, #ff6b6b);
+  border: 1px solid rgba(255, 107, 107, 0.45);
+}
+
+.revise-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.revise-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--border, #2e2e32);
+  border-radius: 8px;
+}
+
+.revise-row-info {
+  min-width: 0;
+}
+
+.revise-editor-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 12px;
+  background: rgba(255, 107, 107, 0.09);
+  border-bottom: 1px solid rgba(255, 107, 107, 0.3);
+  font-size: 0.84rem;
+}
+
+.revise-editor-banner-text {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* ---------- Progress Page (VS Code Dark + Coral) ---------- */
+.progress-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.progress-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.progress-stat-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.progress-stat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.progress-big-num {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.progress-accent-num {
+  font-size: 2rem;
+  font-weight: 700;
+  color: var(--accent, #ff6b6b);
+  line-height: 1.1;
+}
+
+.progress-big-unit {
+  color: var(--text-muted, #a1a1aa);
+  font-size: 0.92rem;
+}
+
+.streak-strip {
+  display: grid;
+  grid-template-columns: repeat(14, minmax(0, 1fr));
+  gap: 4px;
+  margin-top: 12px;
+}
+
+.streak-cell {
+  height: 16px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.streak-cell.active {
+  background: var(--accent, #ff6b6b);
+  border-color: var(--accent, #ff6b6b);
+}
+
+.streak-cell.today {
+  box-shadow: 0 0 0 1px #ffffff;
+}
+
+.weak-topics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.weak-topic-card {
+  padding: 12px;
+  border-radius: 8px;
+  background: rgba(255, 107, 107, 0.06);
+  border: 1px solid rgba(255, 107, 107, 0.3);
+}
+
+.weak-topic-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.progress-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+  gap: 16px;
+}
+
+.progress-breakdown-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.progress-breakdown-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.progress-breakdown-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.progress-concept-name {
+  font-weight: 500;
+  color: var(--text, #e4e4e7);
+}
+
+.progress-bar-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.progress-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.progress-fill-coral {
+  background: var(--accent, #ff6b6b);
+}
+
+.progress-fill-easy {
+  background: #4ec9b0;
+}
+
+.progress-fill-medium {
+  background: #e5c07b;
+}
+
+.progress-fill-hard {
+  background: #ff6b6b;
+}
+
+@media (max-width: 900px) {
+  .progress-summary-grid,
+  .progress-columns {
+    grid-template-columns: 1fr;
+  }
+}

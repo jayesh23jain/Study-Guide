@@ -282,6 +282,7 @@ const CODE_RUNNER_BODY = `
   var execArgs = args;
   var sizeSummary = '';
   var inputDisplay = '';
+  var traceArgs = null;
 
   if (mode === 'seed' && seedTest) {
     var genFn = null;
@@ -319,6 +320,15 @@ const CODE_RUNNER_BODY = `
     sizeSummary = describeInputSize(built.input, params);
     inputDisplay = formatTruncatedInput(built.input, params);
     execArgs = params.map(function (p) { return built.input[p.name]; });
+    // Keep a lightweight clone for "Dry run this test" ONLY when the seed input is
+    // small enough to pass back safely (very large seeds skip Dry run up front).
+    if (__payload.returnTraceArgs && Number(seedTest.sizeHint || 0) < 5000) {
+      try {
+        traceArgs = __structuredClone(execArgs);
+      } catch (_) {
+        traceArgs = null;
+      }
+    }
   }
 
   var startedAt = __perfNow();
@@ -362,7 +372,8 @@ const CODE_RUNNER_BODY = `
       logs: logs,
       runtimeMs: runtimeMs,
       sizeSummary: sizeSummary,
-      inputDisplay: inputDisplay
+      inputDisplay: inputDisplay,
+      traceArgs: traceArgs
     });
   } catch (err) {
     var errMs = Math.round((__perfNow() - startedAt) * 100) / 100;
@@ -373,7 +384,8 @@ const CODE_RUNNER_BODY = `
       logs: logs,
       runtimeMs: errMs,
       sizeSummary: sizeSummary,
-      inputDisplay: inputDisplay
+      inputDisplay: inputDisplay,
+      traceArgs: traceArgs
     });
   }
 `;
@@ -1321,6 +1333,7 @@ export async function runSeedTestInSandbox(
     inputGenerator = '',
     params = [],
     constraints = [],
+    returnTraceArgs = false,
   },
   timeoutMs = 3000
 ) {
@@ -1349,6 +1362,7 @@ export async function runSeedTestInSandbox(
       inputGenerator,
       params,
       constraints,
+      returnTraceArgs,
     },
     timeoutMs,
     onTimeout: () => ({

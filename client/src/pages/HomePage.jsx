@@ -1,9 +1,47 @@
+import { useCallback, useEffect, useState } from 'react';
 import { Link, useOutletContext } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
+import { authFetch } from '../utils/authFetch.js';
+
+function formatStageLabel(intervalDays) {
+  if (intervalDays === 3) return 'Day 3 review';
+  if (intervalDays === 7) return 'Day 7 review';
+  return 'Day 1 review';
+}
 
 export default function HomePage() {
   const { health, loading, error, checkHealth } = useOutletContext();
   const { user } = useAuth();
+
+  const [dueReviews, setDueReviews] = useState([]);
+  const [reviewsLoading, setReviewsLoading] = useState(false);
+  const [reviewsError, setReviewsError] = useState(null);
+
+  const loadDueReviews = useCallback(async () => {
+    if (!user) {
+      setDueReviews([]);
+      setReviewsError(null);
+      return;
+    }
+    setReviewsLoading(true);
+    setReviewsError(null);
+    try {
+      const res = await authFetch('/api/progress/due-reviews');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `Could not load reviews (HTTP ${res.status})`);
+      }
+      setDueReviews(Array.isArray(data.dueToday) ? data.dueToday : []);
+    } catch (err) {
+      setReviewsError(err.message || 'Could not load due revisions.');
+    } finally {
+      setReviewsLoading(false);
+    }
+  }, [user]);
+
+  useEffect(() => {
+    loadDueReviews();
+  }, [loadDueReviews]);
 
   return (
     <section className="page-container">
@@ -27,8 +65,97 @@ export default function HomePage() {
           <Link to="/problems/new" className="btn-secondary">
             + Add Problem
           </Link>
+          <Link to="/progress" className="btn-secondary">
+            Progress
+          </Link>
         </div>
       </div>
+
+      {/* Revise today (spaced repetition: 1 -> 3 -> 7 days) */}
+      {user && (
+        <div className="panel revise-today-panel" style={{ marginBottom: 20 }}>
+          <div className="panel-header">
+            <div className="revise-panel-heading">
+              <h2 className="panel-title">Revise today</h2>
+              <span
+                className={`badge ${
+                  dueReviews.length > 0 ? 'revise-count-badge' : 'badge-diff-easy'
+                }`}
+              >
+                {dueReviews.length} due
+              </span>
+            </div>
+            <Link to="/progress" className="btn-ghost stage-retry-btn">
+              View Progress &rarr;
+            </Link>
+          </div>
+
+          {reviewsLoading && (
+            <p className="muted-text">Checking problems due for revision...</p>
+          )}
+
+          {!reviewsLoading && reviewsError && (
+            <div className="status-banner error" role="alert">
+              <span className="status-dot err" />
+              <span style={{ flex: 1 }}>{reviewsError}</span>
+              <button
+                type="button"
+                className="btn-secondary stage-retry-btn"
+                onClick={loadDueReviews}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {!reviewsLoading && !reviewsError && dueReviews.length === 0 && (
+            <p className="muted-text" style={{ margin: 0 }}>
+              All caught up — no problems due for revision today. Problems you
+              fail, take a hint on, or open a warm-up for show up here on day 1,
+              day 3, and day 7.
+            </p>
+          )}
+
+          {!reviewsLoading && !reviewsError && dueReviews.length > 0 && (
+            <div className="revise-list">
+              {dueReviews.map((item) => (
+                <div key={item.problemSlug} className="revise-row">
+                  <div className="revise-row-info">
+                    <Link
+                      to={`/problems/${encodeURIComponent(item.problemSlug)}?revise=1`}
+                      className="problem-card-title history-title-link"
+                    >
+                      {item.title}
+                    </Link>
+                    <div className="badge-row" style={{ marginTop: 4 }}>
+                      <span
+                        className={`badge badge-diff-${String(item.difficulty || 'Easy').toLowerCase()}`}
+                      >
+                        {item.difficulty}
+                      </span>
+                      <span className="badge badge-size">
+                        {formatStageLabel(item.intervalDays)}
+                      </span>
+                      {item.overdueDays > 0 && (
+                        <span className="badge badge-diff-hard">
+                          {item.overdueDays}d overdue
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <Link
+                    to={`/problems/${encodeURIComponent(item.problemSlug)}?revise=1`}
+                    className="btn btn-primary stage-retry-btn"
+                  >
+                    Revise &rarr;
+                  </Link>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="home-cards-grid">
         <Link to="/problems" className="panel home-action-card">

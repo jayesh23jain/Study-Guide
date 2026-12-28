@@ -12,13 +12,23 @@ import DryRunPlayer, {
 } from '../components/DryRunPlayer.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useWorkspaceLayout } from '../utils/useWorkspaceLayout.js';
-import { authFetch, getStoredToken } from '../utils/authFetch.js';
+import { authFetch, getLocalDateKey, getStoredToken } from '../utils/authFetch.js';
 import {
   clearNotesDraft,
   readNotesDraft,
   resolveNotesDraft,
   saveNotesDraft,
 } from '../utils/notesDraftStorage.js';
+import {
+  clearRevisionCodeDraft,
+  readRevisionCodeDraft,
+  saveRevisionCodeDraft,
+} from '../utils/revisionDraftStorage.js';
+import {
+  estimateArgsSize,
+  findSmallerFailingCase,
+  isInputTooLargeForDryRun,
+} from '../utils/dryRunSubmitHelper.js';
 import {
   formatParamForInput,
   getDefaultInputText,
@@ -84,6 +94,7 @@ export default function ProblemDetailPage() {
   const { slug } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
   const attemptIdFromQuery = searchParams.get('attempt') || '';
+  const isReviseMode = searchParams.get('revise') === '1';
   const navigate = useNavigate();
   const { user, loading: authLoading, sessionExpired } = useAuth();
   const loadedKeyRef = useRef('');
@@ -100,6 +111,8 @@ export default function ProblemDetailPage() {
   const [attemptNotice, setAttemptNotice] = useState('');
   const [savingAttempt, setSavingAttempt] = useState(false);
   const activeAttemptIdRef = useRef(null);
+  const activeRevisionKeyRef = useRef(null);
+  const [revisionBanner, setRevisionBanner] = useState(null);
 
   // Phase 5 learning notes state (user-ID-scoped local draft + timestamp conflict protection)
   const [notes, setNotes] = useState('');
@@ -143,6 +156,7 @@ export default function ProblemDetailPage() {
   const [explanationLoading, setExplanationLoading] = useState(false);
   const [explanationError, setExplanationError] = useState(null);
   const [dryRunCodeOverride, setDryRunCodeOverride] = useState(null);
+  const [dryRunTestContext, setDryRunTestContext] = useState(null);
 
   // Phase 9 Study Together button state
   const [creatingRoom, setCreatingRoom] = useState(false);
@@ -385,6 +399,7 @@ export default function ProblemDetailPage() {
         const bodyPayload = {
           problemSlug: problem.slug,
           attemptId: activeAttemptIdRef.current || undefined,
+          revisionKey: activeRevisionKeyRef.current || undefined,
           code: codeValue,
           status: status || undefined,
           passedTests,
@@ -418,6 +433,13 @@ export default function ProblemDetailPage() {
         if (data.attempt) {
           activeAttemptIdRef.current = data.attempt._id;
           setActiveAttempt(data.attempt);
+          if (activeRevisionKeyRef.current) {
+            clearRevisionCodeDraft({
+              userId: user._id,
+              slug: problem.slug,
+              revisionKey: activeRevisionKeyRef.current,
+            });
+          }
           if (!notesConflictRef.current) {
             lastSavedNotesRef.current = data.attempt.notes ?? '';
             clearNotesDraft({
@@ -428,7 +450,27 @@ export default function ProblemDetailPage() {
             setNotesSaveState('saved');
             setNotesSaveMessage('Saved to active attempt.');
           }
-          if (data.examplesOnlyDowngraded) {
+          if (data.reviewUpdate?.action === 'completed') {
+            setRevisionBanner((prev) =>
+              prev ? { ...prev, completed: true } : prev
+            );
+            setAttemptNotice(
+              'Day 7 revision complete — removed from Revise today!'
+            );
+          } else if (data.reviewUpdate?.action === 'advanced') {
+            setRevisionBanner((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    completed: true,
+                    nextIntervalDays: data.reviewUpdate.nextIntervalDays,
+                  }
+                : prev
+            );
+            setAttemptNotice(
+              `Revision passed! Next review scheduled in ${data.reviewUpdate.nextIntervalDays} days.`
+            );
+          } else if (data.examplesOnlyDowngraded) {
             setAttemptNotice(
               'Examples only — saved as In Progress (not marked Passed until full tests run).'
             );
@@ -698,7 +740,7 @@ export default function ProblemDetailPage() {
   useEffect(() => {
     if (authLoading) return;
 
-    const currentKey = `${slug}:${attemptIdFromQuery}`;
+    const currentKey = `${slug}:${attemptIdFromQuery}:${isReviseMode ? 'revise' : 'solo'}`;
     const incomingUserId = user?._id ? String(user._id) : null;
     const loadedOwnerId = loadedOwnerUserIdRef.current;
 
@@ -743,6 +785,8 @@ export default function ProblemDetailPage() {
       setStages(INITIAL_STAGES);
       setActiveAttempt(null);
       activeAttemptIdRef.current = null;
+      activeRevisionKeyRef.current = null;
+      setRevisionBanner(null);
       setRestoredFromHistory(false);
       setAttemptNotice('');
       setNotes('');
@@ -764,6 +808,7 @@ export default function ProblemDetailPage() {
       setExplanationLoading(false);
       setExplanationError(null);
       setDryRunCodeOverride(null);
+      setDryRunTestContext(null);
       loadedOwnerUserIdRef.current = incomingUserId;
       attemptScopeRef.current = attemptIdFromQuery || 'active';
 
@@ -836,7 +881,68 @@ export default function ProblemDetailPage() {
           found &&
           (!found.problem?.slug || found.problem.slug === loaded.slug);
 
-        if (attemptMatchesProblem) {
+        const todayKey = getLocalDateKey();
+        const activeRev = loaded.activeReview || null;
+        const isReviewDueToday = Boolean(
+          activeRev &&
+            activeRev.status === 'active' &&
+            activeRev.dueDateKey <= todayKey
+        );
+
+        // Revision mode (?revise=1):
+        // - Start from a clean editor without deleting the user's old attempt in History.
+        // - Assign a deterministic `revisionKey` so at most ONE new attempt is created
+        //   per revision cycle and refreshing `?revise=1` restores the user's revision code.
+        const useRevisionFlow = Boolean(
+          isReviseMode && user && !loaded.isEasierProblem && !attemptIdFromQuery
+        );
+
+        let shouldHydrateFoundAttempt = Boolean(attemptMatchesProblem);
+
+        if (useRevisionFlow) {
+          const targetRevisionKey = isReviewDueToday
+            ? activeRev.revisionKey
+            : attemptMatchesProblem && found.revisionKey
+              ? found.revisionKey
+              : `manual:${todayKey}`;
+
+          activeRevisionKeyRef.current = targetRevisionKey;
+          attemptScopeRef.current = `revise:${targetRevisionKey}`;
+
+          const isSameRevisionAttempt = Boolean(
+            attemptMatchesProblem && found.revisionKey === targetRevisionKey
+          );
+
+          if (isSameRevisionAttempt) {
+            // Refreshing `?revise=1` after saving/submitting restores THAT exact revision attempt
+            shouldHydrateFoundAttempt = true;
+            setRevisionBanner({
+              intervalDays: activeRev?.intervalDays || 1,
+              dueDateKey: activeRev?.dueDateKey || todayKey,
+              previousAttemptId: null,
+              completed: !isReviewDueToday && found.status === 'passed',
+            });
+          } else {
+            // Clean revision start: leave old attempt untouched in History!
+            shouldHydrateFoundAttempt = false;
+            const unsavedRevisionCode = readRevisionCodeDraft({
+              userId: user._id,
+              slug: loaded.slug,
+              revisionKey: targetRevisionKey,
+            });
+            if (unsavedRevisionCode !== null) {
+              initialCode = unsavedRevisionCode;
+            }
+            setRevisionBanner({
+              intervalDays: activeRev?.intervalDays || 1,
+              dueDateKey: activeRev?.dueDateKey || todayKey,
+              previousAttemptId: attemptMatchesProblem ? found._id : null,
+              completed: false,
+            });
+          }
+        }
+
+        if (shouldHydrateFoundAttempt && attemptMatchesProblem) {
           activeAttemptIdRef.current = found._id;
           setActiveAttempt(found);
           setRestoredFromHistory(Boolean(attemptIdFromQuery));
@@ -966,7 +1072,7 @@ export default function ProblemDetailPage() {
       loadSeqRef.current += 1;
       activeRunIdRef.current += 1;
     };
-  }, [slug, attemptIdFromQuery, user?._id, authLoading, sessionExpired, runStagedPipeline]);
+  }, [slug, attemptIdFromQuery, isReviseMode, user?._id, authLoading, sessionExpired, runStagedPipeline]);
 
   // Re-validate typed inputs AND constraints on every keystroke
   const parsedParams = useMemo(() => {
@@ -1054,6 +1160,16 @@ export default function ProblemDetailPage() {
 
   function handleCodeChange(nextCode) {
     setCode(nextCode);
+    if (user && problem?.slug && activeRevisionKeyRef.current) {
+      saveRevisionCodeDraft(
+        {
+          userId: user._id,
+          slug: problem.slug,
+          revisionKey: activeRevisionKeyRef.current,
+        },
+        nextCode
+      );
+    }
     // Clear stale line highlight when editing code
     if (dryRunData) {
       setDryRunData(null);
@@ -1140,6 +1256,77 @@ export default function ProblemDetailPage() {
     setDryRunMode(false);
     setShowStatementInDryRun(false);
     setDryRunCodeOverride(null);
+    setDryRunTestContext(null);
+  }
+
+  /**
+   * "Dry run this test" on a failed Submit case:
+   * - Traces the exact submitted code on that failing test's input.
+   * - Shows Expected vs. Actual output beside the Dry run inspector.
+   * - Only skips very large inputs (>= 5,000 items or huge seeds) up front;
+   *   otherwise traces normally and relies on the 500-step cap, offering a
+   *   smaller failing test if one exists.
+   */
+  async function handleDryRunFailedCase(caseItem) {
+    if (!problem || !caseItem) return;
+
+    if (document.activeElement?.closest?.('.monaco-editor')) {
+      document.activeElement.blur();
+    }
+
+    const submittedCode =
+      typeof submitResult?.submittedCode === 'string'
+        ? submitResult.submittedCode
+        : code;
+    const allCases = submitResult?.cases || [];
+    const smallerFailingTest = findSmallerFailingCase(allCases, caseItem);
+    const tooLargeUpFront = isInputTooLargeForDryRun(caseItem);
+
+    setDryRunCodeOverride(submittedCode);
+    setDryRunTestContext({
+      label: caseItem.label || 'Failed Test',
+      sizeSummary: caseItem.sizeSummary || '',
+      inputDisplay: caseItem.inputDisplay || '',
+      expected: caseItem.expected,
+      actual: caseItem.actual,
+      status: caseItem.status,
+      error: caseItem.error || '',
+      errorName: caseItem.errorName || '',
+      isUnverified: !stage2Busy && problem.verificationStatus === 'unverified',
+      tooLargeUpFront,
+      smallerFailingTest,
+      caseObj: caseItem,
+    });
+    setDryRunMode(true);
+    setShowStatementInDryRun(false);
+    setDryRunPlaying(false);
+    setDryRunStepIndex(0);
+
+    if (tooLargeUpFront) {
+      setDryRunData({
+        status: 'ok',
+        steps: [],
+        truncated: true,
+        limit: 500,
+        skippedTooLarge: true,
+      });
+      setDryRunPhase('ready');
+      return;
+    }
+
+    setDryRunData(null);
+    setDryRunPhase('preparing');
+
+    const trace = await runDryRunInWorker({
+      code: submittedCode,
+      functionName: problem.functionName,
+      args: Array.isArray(caseItem.args) ? caseItem.args : [],
+      onPhaseChange: (nextPhase) => setDryRunPhase(nextPhase),
+    });
+
+    setDryRunData(trace);
+    setDryRunStepIndex(0);
+    setDryRunPhase('ready');
   }
 
   /**
@@ -1166,6 +1353,7 @@ export default function ProblemDetailPage() {
       : freeformParsed.args;
 
     setDryRunCodeOverride(null);
+    setDryRunTestContext(null);
     setDryRunMode(true);
     setShowStatementInDryRun(false);
     setDryRunPlaying(false);
@@ -1220,6 +1408,7 @@ export default function ProblemDetailPage() {
     }
 
     setDryRunCodeOverride(savedPassingCode);
+    setDryRunTestContext(null);
     setDryRunMode(true);
     setShowStatementInDryRun(false);
     setDryRunPlaying(false);
@@ -1408,12 +1597,14 @@ export default function ProblemDetailPage() {
     }
 
     setRunning(true);
+    const submittedCode = code;
     const cases = [];
 
     // 1. Stored small/example tests
     for (let i = 0; i < storedTests.length; i++) {
       const test = storedTests[i];
       const args = (problem.params || []).map((p) => test.input?.[p.name]);
+      const inputSizeEstimate = estimateArgsSize(args);
       const inputDisplay = formatTruncatedInput(test.input, problem.params);
       const sizeSummary =
         test.sizeSummary || describeInputSize(test.input, problem.params);
@@ -1421,7 +1612,7 @@ export default function ProblemDetailPage() {
         test.label || (test.isExample ? `Example ${i + 1}` : `Case ${i + 1}`);
 
       const exec = await runCodeInWorker({
-        code,
+        code: submittedCode,
         functionName: problem.functionName,
         args,
       });
@@ -1431,6 +1622,8 @@ export default function ProblemDetailPage() {
           label,
           sizeSummary,
           isLargeSeed: false,
+          args,
+          inputSizeEstimate,
           status: exec.status,
           passed: false,
           error: exec.error,
@@ -1450,6 +1643,8 @@ export default function ProblemDetailPage() {
           label,
           sizeSummary,
           isLargeSeed: false,
+          args,
+          inputSizeEstimate,
           status: 'ok',
           passed,
           actual: exec.result,
@@ -1478,6 +1673,8 @@ export default function ProblemDetailPage() {
           label: seedTest.label,
           sizeSummary: refExec.sizeSummary || seedTest.sizeSummary,
           isLargeSeed: true,
+          seedTest,
+          inputSizeEstimate: Number(seedTest.sizeHint || 0),
           status: 'error',
           passed: false,
           errorName: 'TestGenerationError',
@@ -1491,12 +1688,13 @@ export default function ProblemDetailPage() {
 
       // Worker 2: run user code on the exact same seeded input with a strict 3s timeout
       const userExec = await runSeedTestInWorker({
-        code,
+        code: submittedCode,
         functionName: problem.functionName,
         seedTest,
         inputGenerator: problem.inputGenerator,
         params: problem.params,
         constraints: problem.constraints,
+        returnTraceArgs: true,
       });
 
       const sizeSummary =
@@ -1509,6 +1707,9 @@ export default function ProblemDetailPage() {
           label: seedTest.label,
           sizeSummary,
           isLargeSeed: true,
+          seedTest,
+          args: Array.isArray(userExec.traceArgs) ? userExec.traceArgs : null,
+          inputSizeEstimate: Number(seedTest.sizeHint || 0),
           status: userExec.status,
           passed: false,
           error: userExec.error,
@@ -1528,6 +1729,9 @@ export default function ProblemDetailPage() {
           label: seedTest.label,
           sizeSummary,
           isLargeSeed: true,
+          seedTest,
+          args: Array.isArray(userExec.traceArgs) ? userExec.traceArgs : null,
+          inputSizeEstimate: Number(seedTest.sizeHint || 0),
           status: 'ok',
           passed,
           actual: userExec.result,
@@ -1563,6 +1767,7 @@ export default function ProblemDetailPage() {
 
     setSubmitResult({
       noTests: false,
+      submittedCode,
       passedCount,
       totalCount: cases.length,
       allPassed,
@@ -1852,10 +2057,16 @@ export default function ProblemDetailPage() {
             <span className="editor-tab-dot" />
             <span>{fileName}</span>
             <span className="badge badge-size">Dry Run</span>
-            {dryRunCodeOverride !== null && (
-              <span className="badge badge-diff-easy">
-                Passing code · Example 1
+            {dryRunTestContext ? (
+              <span className="badge badge-diff-hard">
+                Failed Submit · {dryRunTestContext.label}
               </span>
+            ) : (
+              dryRunCodeOverride !== null && (
+                <span className="badge badge-diff-easy">
+                  Passing code · Example 1
+                </span>
+              )
             )}
             <span className="muted-inline">{problem.title}</span>
           </div>
@@ -1873,9 +2084,11 @@ export default function ProblemDetailPage() {
               className="btn-secondary"
               disabled={dryRunBusy}
               onClick={
-                dryRunCodeOverride !== null
-                  ? handleDryRunPassedCode
-                  : handleDryRun
+                dryRunTestContext
+                  ? () => handleDryRunFailedCase(dryRunTestContext.caseObj)
+                  : dryRunCodeOverride !== null
+                    ? handleDryRunPassedCode
+                    : handleDryRun
               }
             >
               {dryRunPhase === 'preparing'
@@ -1956,11 +2169,95 @@ export default function ProblemDetailPage() {
               className="dry-run-vars-pane"
               aria-label="Variables and execution state"
             >
-              <DryRunInspector
-                phase={dryRunPhase}
+              {dryRunTestContext && (
+                <div className="dry-test-compare-card">
+                  <div className="dry-test-compare-head">
+                    <strong>{dryRunTestContext.label}</strong>
+                    {dryRunTestContext.sizeSummary && (
+                      <span className="badge badge-size">
+                        {dryRunTestContext.sizeSummary}
+                      </span>
+                    )}
+                  </div>
+
+                  {dryRunTestContext.inputDisplay && (
+                    <div className="dry-test-compare-input">
+                      <span className="result-label">Input</span>
+                      <pre className="result-code">
+                        {dryRunTestContext.inputDisplay}
+                      </pre>
+                    </div>
+                  )}
+
+                  <div className="result-compare-grid">
+                    <div className="result-section">
+                      <div className="result-label">Your Actual Output</div>
+                      <pre className="result-code result-code-err">
+                        {dryRunTestContext.status !== 'ok'
+                          ? dryRunTestContext.error ||
+                            dryRunTestContext.errorName ||
+                            'Error'
+                          : formatValue(dryRunTestContext.actual)}
+                      </pre>
+                    </div>
+                    <div className="result-section">
+                      <div className="result-label">
+                        Expected Output
+                        {dryRunTestContext.isUnverified ? ' (Unverified)' : ''}
+                      </div>
+                      <pre className="result-code">
+                        {formatValue(dryRunTestContext.expected)}
+                      </pre>
+                    </div>
+                  </div>
+
+                  {(dryRunTestContext.tooLargeUpFront ||
+                    dryRunData?.truncated) && (
+                    <div className="unverified-warning" role="status">
+                      <div>
+                        <strong>
+                          {dryRunTestContext.tooLargeUpFront
+                            ? 'Input too big to trace in 500 steps.'
+                            : 'Trace hit the 500-step limit.'}
+                        </strong>{' '}
+                        {dryRunTestContext.tooLargeUpFront
+                          ? 'Very large inputs cannot be stepped line-by-line within 500 steps.'
+                          : 'This input took more than 500 execution steps to finish.'}
+                      </div>
+                      {dryRunTestContext.smallerFailingTest ? (
+                        <button
+                          type="button"
+                          className="btn-secondary stage-retry-btn"
+                          style={{ marginTop: 8 }}
+                          onClick={() =>
+                            handleDryRunFailedCase(
+                              dryRunTestContext.smallerFailingTest
+                            )
+                          }
+                        >
+                          Dry run smaller failing test:{' '}
+                          {dryRunTestContext.smallerFailingTest.label}
+                          {dryRunTestContext.smallerFailingTest.sizeSummary
+                            ? ` (${dryRunTestContext.smallerFailingTest.sizeSummary})`
+                            : ''}
+                        </button>
+                      ) : (
+                        <div className="muted-inline" style={{ marginTop: 6 }}>
+                          No smaller failing test was found in this Submit.
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {!dryRunTestContext?.tooLargeUpFront && (
+                <DryRunInspector
+                  phase={dryRunPhase}
                 dryRunData={dryRunData}
                 currentStepIndex={dryRunStepIndex}
               />
+              )}
             </section>
           </div>
         </div>
@@ -2601,6 +2898,31 @@ export default function ProblemDetailPage() {
           </div>
         </div>
 
+        {revisionBanner && (
+          <div className="revise-editor-banner" role="status">
+            <div className="revise-editor-banner-text">
+              <span className="badge revise-count-badge">
+                Day {revisionBanner.intervalDays || 1} revision
+              </span>
+              <span>
+                {revisionBanner.completed
+                  ? revisionBanner.nextIntervalDays
+                    ? `Revision passed! Next review in ${revisionBanner.nextIntervalDays} days.`
+                    : 'Revision completed! Your previous attempts stay saved in History.'
+                  : 'Clean editor — your previous code is still saved safely in History.'}
+              </span>
+            </div>
+            {revisionBanner.previousAttemptId && (
+              <Link
+                to={`/problems/${encodeURIComponent(problem.slug)}?attempt=${encodeURIComponent(revisionBanner.previousAttemptId)}`}
+                className="btn-ghost stage-retry-btn"
+              >
+                View previous code &rarr;
+              </Link>
+            )}
+          </div>
+        )}
+
         <div className="editor-area">
           <CodeEditor
             value={code}
@@ -2702,6 +3024,7 @@ export default function ProblemDetailPage() {
               }
               verificationNote={problem.verificationNote}
               tierWarnings={problem.tierWarnings}
+              onDryRunFailedCase={handleDryRunFailedCase}
             />
           ) : bottomTab === 'dryrun' ? (
             <DryRunPlayer

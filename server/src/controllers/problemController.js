@@ -1,7 +1,15 @@
 import Problem, { PARAM_TYPES } from '../models/Problem.js';
 import Attempt from '../models/Attempt.js';
 import StudyRoom from '../models/StudyRoom.js';
+import ReviewItem from '../models/ReviewItem.js';
 import { closeAndDeleteActiveRoom } from '../realtime/studySocket.js';
+import {
+  REVIEW_INTERVAL_DAYS,
+  buildRevisionKey,
+  recordDailyActivitySafe,
+  resolveLocalDateKey,
+  scheduleReviewOnStruggleSafe,
+} from '../utils/spacedRepetition.js';
 
 const ALLOWED_DIFFICULTIES = ['Easy', 'Medium', 'Hard'];
 const JS_IDENTIFIER_RE = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/;
@@ -377,7 +385,8 @@ export async function getProblemBySlug(req, res, next) {
     }
 
     // When viewing an easier warm-up, look up its parent problem so
-    // "Back to your problem" works reliably even after a page refresh.
+    // "Back to your problem" works reliably even after a page refresh,
+    // and schedule the parent problem in "Revise today" (+1 day, non-fatal).
     let parentProblemSlug = null;
     let parentProblemTitle = null;
     if (problem.isEasierProblem) {
@@ -386,11 +395,54 @@ export async function getProblemBySlug(req, res, next) {
         parentFilter.owner = req.user._id;
       }
       const parent = await Problem.findOne(parentFilter)
-        .select('slug title')
+        .select('_id slug title')
         .lean();
       if (parent) {
         parentProblemSlug = parent.slug;
         parentProblemTitle = parent.title;
+        if (req.user?._id) {
+          const todayDateKey = resolveLocalDateKey(req);
+          await Promise.all([
+            scheduleReviewOnStruggleSafe({
+              userId: req.user._id,
+              problemId: parent._id,
+              isEasierProblem: false,
+              trigger: 'warmup',
+              todayDateKey,
+            }),
+            recordDailyActivitySafe({
+              userId: req.user._id,
+              dateKey: todayDateKey,
+            }),
+          ]);
+        }
+      }
+    }
+
+    // Include active spaced-repetition review state for revision mode (?revise=1)
+    let activeReview = null;
+    if (req.user?._id && !problem.isEasierProblem) {
+      try {
+        const rev = await ReviewItem.findOne({
+          user: req.user._id,
+          problem: problem._id,
+          status: 'active',
+        })
+          .select('stage status dueDateKey revisionKey lastTrigger')
+          .lean();
+        if (rev) {
+          const stage = Number(rev.stage) || 0;
+          activeReview = {
+            stage,
+            intervalDays: REVIEW_INTERVAL_DAYS[stage] ?? 1,
+            status: rev.status,
+            dueDateKey: rev.dueDateKey,
+            revisionKey: rev.revisionKey || buildRevisionKey(rev.dueDateKey, stage),
+            lastTrigger: rev.lastTrigger,
+          };
+        }
+      } catch {
+        activeReview = null;
       }
     }
 
@@ -428,6 +480,7 @@ export async function getProblemBySlug(req, res, next) {
         savedUnverifiedEasier,
         parentProblemSlug,
         parentProblemTitle,
+        activeReview,
         concepts: problem.concepts,
         isEasierProblem: problem.isEasierProblem,
         createdAt: problem.createdAt,
@@ -844,6 +897,7 @@ export async function deleteProblem(req, res, next) {
     }
 
     await Attempt.deleteMany({ problem: { $in: idsToClean } });
+    await ReviewItem.deleteMany({ problem: { $in: idsToClean } }).catch(() => {});
     await Problem.deleteOne({ _id: existing._id });
 
     res.json({

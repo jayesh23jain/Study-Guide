@@ -31,6 +31,7 @@ export function runSeedTestInWorker({
   inputGenerator = '',
   params = [],
   constraints = [],
+  returnTraceArgs = false,
   timeoutMs = EXECUTION_TIMEOUT_MS,
 }) {
   return runSeedTestInSandbox(
@@ -41,6 +42,7 @@ export function runSeedTestInWorker({
       inputGenerator,
       params,
       constraints,
+      returnTraceArgs,
     },
     timeoutMs
   );
