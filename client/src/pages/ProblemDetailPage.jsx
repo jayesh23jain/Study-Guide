@@ -52,6 +52,12 @@ import {
   runStage2,
   runStage3,
 } from '../utils/generateTestsFlow.js';
+import {
+  detectConvertibleTreeProblem,
+  runConvertToTreeFlow,
+} from '../utils/treeConversionHelper.js';
+import { postAiWithProgress } from '../utils/streamAiRequest.js';
+import { verifyBundleInWorker } from '../utils/verifyInWorker.js';
 
 function formatValue(value) {
   return JSON.stringify(value);
@@ -160,6 +166,13 @@ export default function ProblemDetailPage() {
 
   // Phase 9 Study Together button state
   const [creatingRoom, setCreatingRoom] = useState(false);
+
+  // Convert-to-Tree upgrade state for existing saved tree-as-array user problems
+  const [convertingToTree, setConvertingToTree] = useState(false);
+  const [convertProgress, setConvertProgress] = useState('');
+  const [convertError, setConvertError] = useState('');
+  const [convertNotice, setConvertNotice] = useState('');
+  const [dismissConvertBanner, setDismissConvertBanner] = useState(false);
 
   // Persistent resizable split layout & narrow-screen pane switcher
   const {
@@ -809,6 +822,11 @@ export default function ProblemDetailPage() {
       setExplanationError(null);
       setDryRunCodeOverride(null);
       setDryRunTestContext(null);
+      setConvertingToTree(false);
+      setConvertProgress('');
+      setConvertError('');
+      setConvertNotice('');
+      setDismissConvertBanner(false);
       loadedOwnerUserIdRef.current = incomingUserId;
       attemptScopeRef.current = attemptIdFromQuery || 'active';
 
@@ -1321,6 +1339,8 @@ export default function ProblemDetailPage() {
       code: submittedCode,
       functionName: problem.functionName,
       args: Array.isArray(caseItem.args) ? caseItem.args : [],
+      params: problem.params || [],
+      returnType: problem.returnType || '',
       onPhaseChange: (nextPhase) => setDryRunPhase(nextPhase),
     });
 
@@ -1365,6 +1385,8 @@ export default function ProblemDetailPage() {
       code,
       functionName: problem.functionName,
       args,
+      params: problem.params || [],
+      returnType: problem.returnType || '',
       onPhaseChange: (nextPhase) => setDryRunPhase(nextPhase),
     });
 
@@ -1420,6 +1442,8 @@ export default function ProblemDetailPage() {
       code: savedPassingCode,
       functionName: problem.functionName,
       args,
+      params: problem.params || [],
+      returnType: problem.returnType || '',
       onPhaseChange: (nextPhase) => setDryRunPhase(nextPhase),
     });
 
@@ -1470,6 +1494,8 @@ export default function ProblemDetailPage() {
       code,
       functionName: problem.functionName,
       args,
+      params: problem.params || [],
+      returnType: problem.returnType || '',
     });
 
     if (userExec.status !== 'ok') {
@@ -1494,6 +1520,8 @@ export default function ProblemDetailPage() {
         code: problem.referenceSolution,
         functionName: problem.functionName,
         args,
+        params: problem.params || [],
+        returnType: problem.returnType || '',
       });
 
       if (refExec.status === 'ok') {
@@ -1615,6 +1643,8 @@ export default function ProblemDetailPage() {
         code: submittedCode,
         functionName: problem.functionName,
         args,
+        params: problem.params || [],
+        returnType: problem.returnType || '',
       });
 
       if (exec.status !== 'ok') {
@@ -1665,7 +1695,9 @@ export default function ProblemDetailPage() {
         seedTest,
         inputGenerator: problem.inputGenerator,
         params: problem.params,
+        returnType: problem.returnType || '',
         constraints: problem.constraints,
+        statement: problem.statement || '',
       });
 
       if (refExec.status !== 'ok') {
@@ -1693,7 +1725,9 @@ export default function ProblemDetailPage() {
         seedTest,
         inputGenerator: problem.inputGenerator,
         params: problem.params,
+        returnType: problem.returnType || '',
         constraints: problem.constraints,
+        statement: problem.statement || '',
         returnTraceArgs: true,
       });
 
@@ -2304,6 +2338,79 @@ export default function ProblemDetailPage() {
       savedPassedCode.trim() &&
       String(explanation.explainedCode || '').trim() !== savedPassedCode.trim()
   );
+  const canConvertToTree =
+    !dismissConvertBanner && detectConvertibleTreeProblem(problem);
+  const problemUsesTree =
+    problem.returnType === 'tree' ||
+    (problem.params || []).some((p) => p?.type === 'tree');
+
+  async function handleConvertToTree() {
+    if (!problem || convertingToTree) return;
+    setConvertingToTree(true);
+    setConvertError('');
+    setConvertNotice('');
+    setConvertProgress('Preparing TreeNode conversion...');
+
+    try {
+      const outcome = await runConvertToTreeFlow(problem, {
+        onProgress: (msg) => setConvertProgress(msg),
+        postStage2: (payload) =>
+          postAiWithProgress(
+            '/api/ai/stage2-tests',
+            { problem: payload },
+            { onProgress: (msg) => setConvertProgress(msg) }
+          ),
+        postStage3: (payload) =>
+          postAiWithProgress(
+            '/api/ai/stage3-easier',
+            { problem: payload },
+            { onProgress: (msg) => setConvertProgress(msg) }
+          ),
+        verifyBundle: verifyBundleInWorker,
+        commitConversion: async (body) => {
+          const res = await authFetch(
+            `/api/problems/${encodeURIComponent(problem.slug)}/convert-to-tree`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(body),
+            }
+          );
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            throw new Error(
+              data.error || `Conversion save failed (HTTP ${res.status}).`
+            );
+          }
+          return data;
+        },
+      });
+
+      // Reload updated problem metadata WITHOUT overwriting the user's code in the editor!
+      const freshRes = await authFetch(
+        `/api/problems/${encodeURIComponent(problem.slug)}`
+      );
+      const freshData = await freshRes.json().catch(() => ({}));
+      if (freshRes.ok && freshData.problem) {
+        setProblem(freshData.problem);
+        setRawInputs(buildInitialParamInputs(freshData.problem));
+        lastStarterRef.current = freshData.problem.starterCode || '';
+      }
+
+      setConvertNotice(
+        outcome.warmupWarning ||
+          `Converted to native binary tree inputs (${outcome.spec.convertedParamNames.join(', ')}). Your existing code and History attempts were kept unchanged${outcome.warmupUpdated ? ', and the warm-up was regenerated in TreeNode format' : ''}. Update your function to use TreeNode ({ val, left, right }) or click Start Fresh for the new starter template.`
+      );
+    } catch (err) {
+      setConvertError(
+        err.message ||
+          'Conversion failed — your old problem type and tests were kept unchanged.'
+      );
+    } finally {
+      setConvertingToTree(false);
+      setConvertProgress('');
+    }
+  }
 
   async function handleStartStudyRoom() {
     if (!problem || !user || problem.isEasierProblem || creatingRoom) return;
@@ -2474,6 +2581,80 @@ export default function ProblemDetailPage() {
             )}
           </div>
         </div>
+
+        {/* Offer non-destructive Convert to Tree for existing saved tree-as-array problems */}
+        {canConvertToTree && (
+          <div className="convert-tree-banner" role="region" aria-label="Convert to binary tree">
+            <div>
+              <strong>Binary tree detected — Convert to Tree?</strong>
+              <p className="muted-text" style={{ margin: '4px 0 0' }}>
+                Switch this problem to native <code>TreeNode</code> inputs (
+                <code>{'{ val, left, right }'}</code>) with tree diagrams in Test
+                Input and Dry Run.{' '}
+                <strong>
+                  Warning: your old array-based code will stay unchanged in the
+                  editor and History, but it won&apos;t run against TreeNode
+                  inputs until you update it.
+                </strong>{' '}
+                {problem.easierProblemStatus !== 'none' &&
+                !problem.easierProblemUsesTree
+                  ? 'Its existing warm-up will also be regenerated in TreeNode format. '
+                  : ''}
+                If generating or verifying new tree tests fails, your old tests
+                and type stay untouched.
+              </p>
+            </div>
+
+            {convertingToTree && (
+              <div className="status-banner">
+                <span className="status-dot warn pulse-dot" />
+                <span>{convertProgress || 'Converting to Tree...'}</span>
+              </div>
+            )}
+
+            {!convertingToTree && convertError && (
+              <div className="status-banner error" role="alert">
+                <span className="status-dot err" />
+                <span>{convertError}</span>
+              </div>
+            )}
+
+            <div className="convert-tree-banner-actions">
+              <button
+                type="button"
+                className="btn"
+                disabled={convertingToTree}
+                onClick={handleConvertToTree}
+              >
+                {convertingToTree ? 'Converting...' : 'Convert to Tree'}
+              </button>
+              {!convertingToTree && (
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => setDismissConvertBanner(true)}
+                >
+                  Keep as array for now
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {convertNotice && (
+          <div className="status-banner connected" role="status" style={{ marginBottom: 14 }}>
+            <span className="status-dot ok" />
+            <span>{convertNotice}</span>
+          </div>
+        )}
+
+        {restoredFromHistory && problemUsesTree && hasInputError && (
+          <div className="hint-box" style={{ marginTop: 0, marginBottom: 14 }}>
+            This saved History attempt uses an older array input format — your
+            code and notes remain fully readable below. Click an Example preset
+            in Test Input if you want to run it with TreeNode inputs.
+          </div>
+        )}
 
         {/* Phase 7: Always show "Try an easier one" on original problems (never on easier problems) */}
         {showEasierOffer && (

@@ -1,6 +1,6 @@
 import mongoose from 'mongoose';
 
-// Supported input/return types for version 1 (from PLAN.md)
+// Supported input/return types (version 1 + binary trees; no linked lists)
 export const PARAM_TYPES = [
   'int',
   'string',
@@ -8,6 +8,7 @@ export const PARAM_TYPES = [
   'int[]',
   'string[]',
   'int[][]',
+  'tree',
 ];
 
 const paramSchema = new mongoose.Schema(
@@ -70,6 +71,15 @@ const seedTestSchema = new mongoose.Schema(
       type: String,
       enum: ['random', 'all-min', 'all-max'],
       default: 'random',
+    },
+    treeShape: {
+      type: String,
+      enum: ['', 'empty', 'single', 'balanced', 'left-skewed', 'right-skewed'],
+      default: '',
+    },
+    uniqueValues: {
+      type: Boolean,
+      default: false,
     },
     sizeSummary: { type: String, default: '' },
     cappedFrom: { type: Number, default: null },

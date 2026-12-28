@@ -1,7 +1,9 @@
 /**
- * Typed input parsing, validation, and quick-paste helpers for version 1 types:
- * int, string, boolean, int[], string[], int[][]
+ * Typed input parsing, validation, and quick-paste helpers for supported types:
+ * int, string, boolean, int[], string[], int[][], tree
  */
+
+import { validateTreeArray } from './treeCodec.js';
 
 export function getDefaultInputText(type) {
   switch (type) {
@@ -17,6 +19,8 @@ export function getDefaultInputText(type) {
       return '["a", "b"]';
     case 'int[][]':
       return '[[1, 2], [3, 4]]';
+    case 'tree':
+      return '[1, 2, 3]';
     default:
       return '';
   }
@@ -192,6 +196,29 @@ export function parseParamValue(rawText, type, paramName = 'value') {
           };
         }
       }
+    }
+    return { ok: true, value: parsed };
+  }
+
+  if (type === 'tree') {
+    if (!trimmed) {
+      return {
+        ok: false,
+        error: `${paramName} must be a level-order array like [1, 2, 3, null, 4] (use [] for an empty tree)`,
+      };
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return {
+        ok: false,
+        error: `${paramName} must be valid JSON level-order array (integers and null), e.g. [1, 2, 3, null, 4]`,
+      };
+    }
+    const treeCheck = validateTreeArray(parsed, paramName);
+    if (!treeCheck.ok) {
+      return { ok: false, error: treeCheck.error };
     }
     return { ok: true, value: parsed };
   }

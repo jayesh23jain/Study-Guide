@@ -59,12 +59,18 @@ async function generateUniqueSlug(title) {
 }
 
 // Build a clean default JS skeleton from functionName and typed params.
-function buildDefaultStarterCode(functionName, params = []) {
+function buildDefaultStarterCode(functionName, params = [], returnType = '') {
+  const usesTree =
+    returnType === 'tree' ||
+    (Array.isArray(params) && params.some((p) => p?.type === 'tree'));
+  const treeHeader = usesTree
+    ? '// Binary tree node: { val, left, right } (TreeNode is available globally; empty tree is null)\n'
+    : '';
   if (functionName) {
     const argList = params.map((p) => p.name).join(', ');
-    return `function ${functionName}(${argList}) {\n  // Write your solution here\n}\n`;
+    return `${treeHeader}function ${functionName}(${argList}) {\n  // Write your solution here\n}\n`;
   }
-  return `// Write your JavaScript solution here\nfunction solve() {\n  \n}\n`;
+  return `${treeHeader}// Write your JavaScript solution here\nfunction solve() {\n  \n}\n`;
 }
 
 function normalizeConstraints(constraints) {
@@ -121,6 +127,14 @@ const ALLOWED_SEED_TIERS = new Set([
   'all-max',
 ]);
 const ALLOWED_VALUE_MODES = new Set(['random', 'all-min', 'all-max']);
+const ALLOWED_TREE_SHAPES = new Set([
+  '',
+  'empty',
+  'single',
+  'balanced',
+  'left-skewed',
+  'right-skewed',
+]);
 
 function normalizeSeedTests(rawSeedTests) {
   if (!Array.isArray(rawSeedTests)) return [];
@@ -140,6 +154,10 @@ function normalizeSeedTests(rawSeedTests) {
       seed: Math.trunc(s.seed),
       sizeHint: Math.max(0, Math.trunc(s.sizeHint)),
       valueMode: ALLOWED_VALUE_MODES.has(s.valueMode) ? s.valueMode : 'random',
+      treeShape: ALLOWED_TREE_SHAPES.has(String(s.treeShape || ''))
+        ? String(s.treeShape || '')
+        : '',
+      uniqueValues: Boolean(s.uniqueValues),
       sizeSummary: String(s.sizeSummary || '').trim(),
       cappedFrom:
         typeof s.cappedFrom === 'number' && Number.isFinite(s.cappedFrom)
@@ -240,7 +258,7 @@ function validateUserProblemBody(body = {}) {
   const cleanConstraints = normalizeConstraints(constraints);
   const cleanStarterCode = String(starterCode).trim()
     ? String(starterCode)
-    : buildDefaultStarterCode(cleanFunctionName, cleanParams);
+    : buildDefaultStarterCode(cleanFunctionName, cleanParams, cleanReturnType);
 
   const cleanExamples = normalizeTests(
     Array.isArray(examples)
@@ -459,7 +477,11 @@ export async function getProblemBySlug(req, res, next) {
         returnType: problem.returnType,
         starterCode:
           problem.starterCode ||
-          buildDefaultStarterCode(problem.functionName, problem.params),
+          buildDefaultStarterCode(
+            problem.functionName,
+            problem.params,
+            problem.returnType
+          ),
         constraints: problem.constraints,
         examples,
         tests: allTests,
@@ -477,6 +499,11 @@ export async function getProblemBySlug(req, res, next) {
         easierProblemNote: problem.easierProblem?.verificationNote || '',
         easierProblemSlug: easierVerified ? problem.easierProblem.slug : null,
         easierProblemTitle: easierVerified ? problem.easierProblem.title : null,
+        easierProblemUsesTree: Boolean(
+          problem.easierProblem &&
+            (problem.easierProblem.returnType === 'tree' ||
+              (problem.easierProblem.params || []).some((p) => p.type === 'tree'))
+        ),
         savedUnverifiedEasier,
         parentProblemSlug,
         parentProblemTitle,
@@ -722,7 +749,8 @@ export async function saveGeneratedTests(req, res, next) {
       if (existing.functionName) {
         existing.starterCode = buildDefaultStarterCode(
           existing.functionName,
-          existing.params
+          existing.params,
+          existing.returnType
         );
       }
 
@@ -798,7 +826,13 @@ export async function saveGeneratedTests(req, res, next) {
             : '',
           anyOrder: Boolean(easierPayload.anyOrder),
           constraints: normalizeConstraints(easierPayload.constraints),
-          starterCode: buildDefaultStarterCode(epFn, epParams),
+          starterCode: buildDefaultStarterCode(
+            epFn,
+            epParams,
+            PARAM_TYPES.includes(String(easierPayload.returnType || '').trim())
+              ? String(easierPayload.returnType).trim()
+              : ''
+          ),
           tests: normalizeTests(easierPayload.tests),
           seedTests: normalizeSeedTests(easierPayload.seedTests),
           tierWarnings: Array.isArray(easierPayload.tierWarnings)
@@ -904,6 +938,249 @@ export async function deleteProblem(req, res, next) {
       deleted: true,
       slug: existing.slug,
       deletedRooms: linkedRooms.length,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/problems/:slug/convert-to-tree
+ * Atomically upgrades a saved user problem from array-encoded trees to native
+ * `type: "tree"` ONLY AFTER the new tree test suite has been generated and
+ * verified in the browser Web Worker.
+ * - Never touches existing Attempt documents (old code & History stay intact!).
+ * - Refuses unverified conversions so old tests & types stay preserved on failure.
+ * - Optionally upgrades the linked warm-up problem if a verified tree warm-up is provided.
+ */
+export async function convertProblemToTree(req, res, next) {
+  try {
+    const slug = req.params.slug.toLowerCase().trim();
+    const existing = await Problem.findOne({ slug });
+
+    if (!existing) {
+      return res.status(404).json({ error: `Problem "${slug}" not found.` });
+    }
+    if (existing.source !== 'user') {
+      return res
+        .status(403)
+        .json({ error: 'Sample problems cannot be converted.' });
+    }
+    if (!isOwnedByUser(existing, req.user._id)) {
+      return res
+        .status(403)
+        .json({ error: 'You do not have permission to convert this problem.' });
+    }
+    if (existing.isEasierProblem) {
+      return res
+        .status(400)
+        .json({ error: 'Convert the main problem instead of its warm-up.' });
+    }
+
+    const {
+      functionName,
+      params,
+      returnType,
+      anyOrder,
+      constraints,
+      tests,
+      seedTests,
+      tierWarnings,
+      referenceSolution,
+      bruteForceSolution,
+      inputGenerator,
+      verificationStatus,
+      verificationNote,
+      easierProblem: easierPayload,
+    } = req.body || {};
+
+    if (verificationStatus !== 'verified') {
+      return res.status(400).json({
+        error:
+          'New tree tests could not be verified — keeping your old problem type and tests unchanged.',
+      });
+    }
+
+    const validParams = Array.isArray(params)
+      ? params
+          .filter(
+            (p) =>
+              p?.name &&
+              JS_IDENTIFIER_RE.test(String(p.name).trim()) &&
+              PARAM_TYPES.includes(String(p.type || '').trim())
+          )
+          .map((p) => ({
+            name: String(p.name).trim(),
+            type: String(p.type).trim(),
+          }))
+      : [];
+
+    const cleanReturnType = PARAM_TYPES.includes(String(returnType || '').trim())
+      ? String(returnType).trim()
+      : existing.returnType || '';
+
+    const hasTreeType =
+      cleanReturnType === 'tree' ||
+      validParams.some((p) => p.type === 'tree');
+
+    if (validParams.length === 0 || !hasTreeType) {
+      return res.status(400).json({
+        error: 'Converted problem must include at least one "tree" parameter or return type.',
+      });
+    }
+
+    const cleanTests = normalizeTests(tests);
+    if (cleanTests.length === 0) {
+      return res.status(400).json({
+        error: 'At least one verified tree test case is required to convert.',
+      });
+    }
+
+    if (cleanTests.length > MAX_TESTS_COUNT) {
+      return res.status(400).json({
+        error: `At most ${MAX_TESTS_COUNT} stored tests are allowed.`,
+      });
+    }
+    if (Array.isArray(seedTests) && seedTests.length > MAX_SEED_TESTS_COUNT) {
+      return res.status(400).json({
+        error: `At most ${MAX_SEED_TESTS_COUNT} seed tests are allowed.`,
+      });
+    }
+    for (const [label, val] of [
+      ['referenceSolution', referenceSolution],
+      ['bruteForceSolution', bruteForceSolution],
+      ['inputGenerator', inputGenerator],
+    ]) {
+      if (typeof val === 'string' && val.length > MAX_AI_CODE_LENGTH) {
+        return res.status(400).json({
+          error: `${label} exceeds maximum length.`,
+        });
+      }
+    }
+
+    const cleanFn =
+      functionName && JS_IDENTIFIER_RE.test(String(functionName).trim())
+        ? String(functionName).trim()
+        : existing.functionName;
+
+    existing.functionName = cleanFn;
+    existing.params = validParams;
+    existing.returnType = cleanReturnType;
+    if (typeof anyOrder === 'boolean') existing.anyOrder = anyOrder;
+    if (Array.isArray(constraints) && constraints.length > 0) {
+      existing.constraints = normalizeConstraints(constraints);
+    }
+    existing.starterCode = buildDefaultStarterCode(
+      cleanFn,
+      validParams,
+      cleanReturnType
+    );
+    existing.tests = cleanTests;
+    existing.seedTests = normalizeSeedTests(seedTests);
+    existing.tierWarnings = Array.isArray(tierWarnings)
+      ? tierWarnings.map((w) => String(w || '').trim()).filter(Boolean)
+      : [];
+    if (typeof referenceSolution === 'string') {
+      existing.referenceSolution = referenceSolution;
+    }
+    if (typeof bruteForceSolution === 'string') {
+      existing.bruteForceSolution = bruteForceSolution;
+    }
+    if (typeof inputGenerator === 'string') {
+      existing.inputGenerator = inputGenerator;
+    }
+    existing.verificationStatus = 'verified';
+    existing.verificationNote = String(verificationNote || '').trim();
+    existing.testsStale = false;
+
+    // Optional verified tree warm-up replacement (only replace if verified!)
+    let warmupUpdated = false;
+    if (
+      easierPayload &&
+      easierPayload.verificationStatus === 'verified' &&
+      easierPayload.title &&
+      easierPayload.statement
+    ) {
+      const epParams = Array.isArray(easierPayload.params)
+        ? easierPayload.params
+            .filter(
+              (p) =>
+                p?.name &&
+                JS_IDENTIFIER_RE.test(String(p.name).trim()) &&
+                PARAM_TYPES.includes(String(p.type || '').trim())
+            )
+            .map((p) => ({
+              name: String(p.name).trim(),
+              type: String(p.type).trim(),
+            }))
+        : [];
+      const epFn = JS_IDENTIFIER_RE.test(
+        String(easierPayload.functionName || '').trim()
+      )
+        ? String(easierPayload.functionName).trim()
+        : '';
+      const epReturn = PARAM_TYPES.includes(
+        String(easierPayload.returnType || '').trim()
+      )
+        ? String(easierPayload.returnType).trim()
+        : '';
+
+      if (epFn && epParams.length > 0) {
+        const epFields = {
+          title: String(easierPayload.title).trim(),
+          statement: String(easierPayload.statement).trim(),
+          difficulty: 'Easy',
+          source: 'user',
+          owner: req.user._id,
+          isEasierProblem: true,
+          easierProblem: null,
+          concepts: Array.isArray(easierPayload.concepts)
+            ? easierPayload.concepts.map((c) => String(c).trim()).filter(Boolean)
+            : [],
+          functionName: epFn,
+          params: epParams,
+          returnType: epReturn,
+          anyOrder: Boolean(easierPayload.anyOrder),
+          constraints: normalizeConstraints(easierPayload.constraints),
+          starterCode: buildDefaultStarterCode(epFn, epParams, epReturn),
+          tests: normalizeTests(easierPayload.tests),
+          seedTests: normalizeSeedTests(easierPayload.seedTests),
+          tierWarnings: Array.isArray(easierPayload.tierWarnings)
+            ? easierPayload.tierWarnings
+                .map((w) => String(w || '').trim())
+                .filter(Boolean)
+            : [],
+          referenceSolution: String(easierPayload.referenceSolution || ''),
+          bruteForceSolution: String(easierPayload.bruteForceSolution || ''),
+          inputGenerator: String(easierPayload.inputGenerator || ''),
+          verificationStatus: 'verified',
+          verificationNote: String(easierPayload.verificationNote || '').trim(),
+          testsStale: false,
+        };
+
+        if (existing.easierProblem) {
+          await Problem.findByIdAndUpdate(
+            existing.easierProblem,
+            { $set: epFields },
+            { runValidators: true }
+          );
+        } else {
+          const epSlug = await generateUniqueSlug(epFields.title);
+          const epDoc = await Problem.create({ ...epFields, slug: epSlug });
+          existing.easierProblem = epDoc._id;
+        }
+        warmupUpdated = true;
+      }
+    }
+
+    await existing.save();
+
+    res.json({
+      converted: true,
+      slug: existing.slug,
+      warmupUpdated,
+      verificationStatus: existing.verificationStatus,
+      totalTests: existing.tests.length + existing.seedTests.length,
     });
   } catch (error) {
     next(error);

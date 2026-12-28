@@ -25,18 +25,28 @@ function stripModuleSyntax(source) {
     .replace(/^\s*export\s+(?=(?:const|let|var|function|class)\b)/gm, '');
 }
 
+let cachedTreeHelpers = null;
 let cachedSeedHelpers = null;
 let cachedVerifyHelpers = null;
 
 // Lazy-load Vite ?raw helper modules on first browser execution so Node unit
 // tests can import client modules without Vite's ?raw loader.
+async function getTreeHelperBundle() {
+  if (cachedTreeHelpers !== null) return cachedTreeHelpers;
+  const tcMod = await import('./treeCodec.js?raw');
+  cachedTreeHelpers = stripModuleSyntax(tcMod.default);
+  return cachedTreeHelpers;
+}
+
 async function getSeedHelperBundle() {
   if (cachedSeedHelpers !== null) return cachedSeedHelpers;
-  const [cvMod, tpMod] = await Promise.all([
+  const [tcMod, cvMod, tpMod] = await Promise.all([
+    import('./treeCodec.js?raw'),
     import('./constraintValidator.js?raw'),
     import('./testTierPlanner.js?raw'),
   ]);
   cachedSeedHelpers = [
+    stripModuleSyntax(tcMod.default),
     stripModuleSyntax(cvMod.default),
     stripModuleSyntax(tpMod.default),
   ].join('\n\n');
@@ -45,12 +55,14 @@ async function getSeedHelperBundle() {
 
 async function getVerifyHelperBundle() {
   if (cachedVerifyHelpers !== null) return cachedVerifyHelpers;
-  const [coMod, cvMod, tpMod] = await Promise.all([
+  const [tcMod, coMod, cvMod, tpMod] = await Promise.all([
+    import('./treeCodec.js?raw'),
     import('./compareOutputs.js?raw'),
     import('./constraintValidator.js?raw'),
     import('./testTierPlanner.js?raw'),
   ]);
   cachedVerifyHelpers = [
+    stripModuleSyntax(tcMod.default),
     stripModuleSyntax(coMod.default),
     stripModuleSyntax(cvMod.default),
     stripModuleSyntax(tpMod.default),
@@ -233,9 +245,10 @@ const CODE_RUNNER_BODY = `
     var silent = { log: function () {}, info: function () {}, warn: function () {}, error: function () {} };
     var factory = new Function(
       'console',
+      'TreeNode',
       '"use strict";\\n' + code + '\\n;\\nreturn typeof ' + fnName + ' === "function" ? ' + fnName + ' : null;'
     );
-    return factory(silent);
+    return factory(silent, TreeNode);
   }
 
   var mode = __payload.mode || 'direct';
@@ -245,7 +258,9 @@ const CODE_RUNNER_BODY = `
   var seedTest = __payload.seedTest || null;
   var inputGenerator = __payload.inputGenerator || '';
   var params = __payload.params || [];
+  var returnType = String(__payload.returnType || '');
   var constraints = __payload.constraints || [];
+  var statement = String(__payload.statement || '');
 
   var logs = [];
   var logsTruncated = false;
@@ -302,7 +317,10 @@ const CODE_RUNNER_BODY = `
       options: {
         tier: seedTest.tier,
         targetLength: seedTest.sizeHint,
-        valueMode: seedTest.valueMode
+        valueMode: seedTest.valueMode,
+        treeShape: seedTest.treeShape || '',
+        uniqueValues: Boolean(seedTest.uniqueValues),
+        statement: statement
       }
     });
 
@@ -336,9 +354,10 @@ const CODE_RUNNER_BODY = `
   try {
     var factory = new Function(
       'console',
+      'TreeNode',
       '"use strict";\\n' + code + '\\n;\\nreturn typeof ' + targetName + ' === "function" ? ' + targetName + ' : null;'
     );
-    var userFn = factory(capturedConsole);
+    var userFn = factory(capturedConsole, TreeNode);
 
     if (typeof userFn !== 'function') {
       __reply({
@@ -354,7 +373,18 @@ const CODE_RUNNER_BODY = `
     }
 
     var callArgs = mode === 'seed' ? execArgs : __structuredClone(execArgs);
+    if (Array.isArray(params) && params.length > 0) {
+      callArgs = callArgs.map(function (arg, idx) {
+        if (params[idx] && params[idx].type === 'tree') {
+          return arrayToTree(arg);
+        }
+        return arg;
+      });
+    }
     var rawResult = userFn.apply(undefined, callArgs);
+    if (returnType === 'tree') {
+      rawResult = treeToArray(rawResult);
+    }
     var runtimeMs = Math.round((__perfNow() - startedAt) * 100) / 100;
 
     if (logsTruncated) {
@@ -395,9 +425,89 @@ const DRY_RUN_BODY = `
   var MAX_COLLECTION_ITEMS = 60;
   var MAX_OBJECT_KEYS = 40;
   var MAX_SNAPSHOT_DEPTH = 4;
+  var MAX_TREE_SNAPSHOT_NODES = 64;
+  var MAX_TREE_SNAPSHOT_DEPTH = 12;
   var MAX_STACK_FRAMES = 40;
   var MAX_LOG_LINES = 100;
   var JS_IDENTIFIER_RE = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/;
+
+  var __treeNodeIdSeq = 0;
+  function __nextTreeNodeId() {
+    __treeNodeIdSeq += 1;
+    return __treeNodeIdSeq;
+  }
+
+  function __ensureNodeId(node) {
+    if (!node || typeof node !== 'object') return null;
+    if (typeof node.__treeNodeId === 'number') return node.__treeNodeId;
+    var id = __nextTreeNodeId();
+    try {
+      Object.defineProperty(node, '__treeNodeId', {
+        value: id,
+        enumerable: false,
+        writable: false,
+        configurable: true
+      });
+    } catch (_) {}
+    return id;
+  }
+
+  function TrackedTreeNode(val, left, right) {
+    this.val = val === undefined ? 0 : val;
+    this.left = left === undefined ? null : left;
+    this.right = right === undefined ? null : right;
+    __ensureNodeId(this);
+  }
+  TrackedTreeNode.prototype = Object.create(TreeNode.prototype);
+  TrackedTreeNode.prototype.constructor = TrackedTreeNode;
+
+  function snapshotTreeStructure(root) {
+    if (!root || !isTreeNodeLike(root)) {
+      return {
+        __kind: 'TreeSnapshot',
+        root: null,
+        nodeCount: 0,
+        height: 0,
+        truncated: false
+      };
+    }
+
+    var visited = new Set();
+    var nodeCount = 0;
+    var maxHeight = 0;
+    var truncated = false;
+
+    function cloneSubtree(node, depth) {
+      if (!node || !isTreeNodeLike(node)) return null;
+      if (visited.has(node)) {
+        truncated = true;
+        return null;
+      }
+      if (depth > MAX_TREE_SNAPSHOT_DEPTH || nodeCount >= MAX_TREE_SNAPSHOT_NODES) {
+        truncated = true;
+        return null;
+      }
+      visited.add(node);
+      nodeCount += 1;
+      if (depth > maxHeight) maxHeight = depth;
+
+      return {
+        nodeId: __ensureNodeId(node),
+        val: node.val,
+        left: cloneSubtree(node.left, depth + 1),
+        right: cloneSubtree(node.right, depth + 1)
+      };
+    }
+
+    var clonedRoot = cloneSubtree(root, 1);
+    return {
+      __kind: 'TreeSnapshot',
+      root: clonedRoot,
+      nodeCount: nodeCount,
+      height: maxHeight,
+      truncated: truncated
+    };
+  }
 
   function StepLimitReached() {
     this.name = 'StepLimitReached';
@@ -456,6 +566,15 @@ const DRY_RUN_BODY = `
     seen.add(value);
 
     try {
+      if (isTreeNodeLike(value)) {
+        return {
+          __kind: 'TreeNode',
+          nodeId: __ensureNodeId(value),
+          val: value.val,
+          hasLeft: Boolean(value.left),
+          hasRight: Boolean(value.right)
+        };
+      }
       if (Array.isArray(value)) {
         var items = value.slice(0, MAX_COLLECTION_ITEMS).map(function (item) {
           return snapshotValue(item, depth + 1, seen);
@@ -533,6 +652,9 @@ const DRY_RUN_BODY = `
   var instrumentedCode = __payload.instrumentedCode || '';
   var targetName = String(__payload.targetName || '').trim();
   var args = __payload.args || [];
+  var params = __payload.params || [];
+  var returnType = String(__payload.returnType || '');
+  var inputTreeRoots = [];
 
   if (!JS_IDENTIFIER_RE.test(targetName)) {
     __reply({
@@ -622,6 +744,16 @@ const DRY_RUN_BODY = `
       };
     });
 
+    var treeSnapshots =
+      inputTreeRoots.length > 0
+        ? inputTreeRoots.map(function (entry) {
+            return {
+              name: entry.name,
+              snapshot: snapshotTreeStructure(entry.root)
+            };
+          })
+        : [];
+
     steps.push({
       step: steps.length + 1,
       line: line,
@@ -631,6 +763,7 @@ const DRY_RUN_BODY = `
       returnValue: hasReturn ? snapshotValue(returnVal) : null,
       callStack: stackSnapshot,
       stackDepth: callStack.length,
+      trees: treeSnapshots,
       logs: logs.slice()
     });
   }
@@ -640,12 +773,13 @@ const DRY_RUN_BODY = `
   try {
     var factory = new Function(
       'console',
+      'TreeNode',
       '__trace',
       '__enter',
       '__exit',
       '"use strict";\\n' + instrumentedCode + '\\n;\\nreturn typeof ' + targetName + ' === "function" ? ' + targetName + ' : null;'
     );
-    var userFn = factory(capturedConsole, __trace, __enter, __exit);
+    var userFn = factory(capturedConsole, TrackedTreeNode, __trace, __enter, __exit);
 
     if (typeof userFn !== 'function') {
       __reply({
@@ -661,8 +795,29 @@ const DRY_RUN_BODY = `
     }
 
     var clonedArgs = __structuredClone(args);
+    if (Array.isArray(params) && params.length > 0) {
+      clonedArgs = clonedArgs.map(function (arg, idx) {
+        if (params[idx] && params[idx].type === 'tree') {
+          var treeRoot = arrayToTree(arg, {
+            tagIds: true,
+            nextIdFn: __nextTreeNodeId
+          });
+          inputTreeRoots.push({
+            name: params[idx].name || 'root',
+            root: treeRoot
+          });
+          return treeRoot;
+        }
+        return arg;
+      });
+    }
     var finalResult = userFn.apply(undefined, clonedArgs);
     var runtimeMs = Math.round((__perfNow() - startedAt) * 100) / 100;
+
+    var finalSnap =
+      returnType === 'tree'
+        ? snapshotValue(treeToArray(finalResult))
+        : snapshotValue(finalResult);
 
     __reply({
       phase: 'done',
@@ -670,7 +825,7 @@ const DRY_RUN_BODY = `
       steps: steps,
       truncated: false,
       limit: MAX_STEPS,
-      result: snapshotValue(finalResult),
+      result: finalSnap,
       runtimeMs: runtimeMs
     });
   } catch (err) {
@@ -718,9 +873,10 @@ const VERIFY_TESTS_BODY = `
     };
     var factory = new Function(
       'console',
+      'TreeNode',
       '"use strict";\\n' + code + '\\n;\\nreturn typeof ' + fnName + ' === "function" ? ' + fnName + ' : null;'
     );
-    var fn = factory(silentConsole);
+    var fn = factory(silentConsole, TreeNode);
     if (typeof fn !== 'function') {
       throw new Error('Function "' + fnName + '" was not found in generated code.');
     }
@@ -730,13 +886,32 @@ const VERIFY_TESTS_BODY = `
   var mode = __payload.mode || 'full';
   var functionName = __payload.functionName;
   var params = __payload.params || [];
+  var returnType = String(__payload.returnType || '');
   var constraints = __payload.constraints || [];
+  var statement = String(__payload.statement || '');
   var examples = __payload.examples || [];
   var existingTests = __payload.existingTests || [];
   var anyOrder = Boolean(__payload.anyOrder);
   var referenceSolution = __payload.referenceSolution || '';
   var bruteForceSolution = __payload.bruteForceSolution || '';
   var inputGenerator = __payload.inputGenerator || '';
+
+  function prepareCallArgs(rawArgs) {
+    var cloned = __structuredClone(rawArgs);
+    return cloned.map(function (arg, idx) {
+      if (params[idx] && params[idx].type === 'tree') {
+        return arrayToTree(arg);
+      }
+      return arg;
+    });
+  }
+
+  function normalizeOutput(rawOut) {
+    if (returnType === 'tree') {
+      return treeToArray(rawOut);
+    }
+    return rawOut;
+  }
 
   try {
     var refFn = compileFunction(referenceSolution, functionName);
@@ -763,10 +938,12 @@ const VERIFY_TESTS_BODY = `
       throw new Error('Missing inputGenerator for verification.');
     }
 
-    var plan = buildTierPlan(params, constraints);
+    var plan = buildTierPlan(params, constraints, { statement: statement });
     var smallEdgeSpecs = plan.smallEdgeSpecs;
     var largeSeedSpecs = plan.largeSeedSpecs;
     var warnings = plan.warnings;
+    var uniqueRequired = requiresUniqueValues(constraints, statement);
+    var paramLinks = detectScalarInTreeLinks(params, constraints, statement);
 
     var verified = true;
     var issues = [];
@@ -784,7 +961,7 @@ const VERIFY_TESTS_BODY = `
       var ex = sourceExamples[i];
       var exArgs = params.map(function (p) { return ex.input && ex.input[p.name]; });
       try {
-        var refOut = refFn.apply(undefined, __structuredClone(exArgs));
+        var refOut = normalizeOutput(refFn.apply(undefined, prepareCallArgs(exArgs)));
         if (!areOutputsEqual(refOut, ex.expected, anyOrder)) {
           verified = false;
           issues.push(
@@ -816,7 +993,11 @@ const VERIFY_TESTS_BODY = `
         options: {
           tier: spec.tier,
           targetLength: spec.sizeHint,
-          valueMode: spec.valueMode
+          valueMode: spec.valueMode,
+          treeShape: spec.treeShape || '',
+          uniqueValues: Boolean(spec.uniqueValues),
+          statement: statement,
+          links: paramLinks
         }
       });
 
@@ -827,9 +1008,9 @@ const VERIFY_TESTS_BODY = `
 
       var edgeArgs = params.map(function (p) { return generated.input[p.name]; });
       try {
-        var edgeRefOut = refFn.apply(undefined, __structuredClone(edgeArgs));
+        var edgeRefOut = normalizeOutput(refFn.apply(undefined, prepareCallArgs(edgeArgs)));
         if (bruteFn) {
-          var edgeBruteOut = bruteFn.apply(undefined, __structuredClone(edgeArgs));
+          var edgeBruteOut = normalizeOutput(bruteFn.apply(undefined, prepareCallArgs(edgeArgs)));
           if (!areOutputsEqual(edgeRefOut, edgeBruteOut, anyOrder)) {
             verified = false;
             issues.push(
@@ -867,22 +1048,30 @@ const VERIFY_TESTS_BODY = `
         attempts += 1;
         var candidateInput;
         try {
-          candidateInput = genFn(rng, { tier: 'small', valueMode: 'random' });
+          candidateInput = genFn(rng, {
+            tier: 'small',
+            valueMode: 'random',
+            uniqueValues: uniqueRequired
+          });
         } catch (err) {
           verified = false;
           issues.push('Input generator threw on attempt ' + attempts + ': ' + err.message);
           break;
         }
 
-        var check = validateInputAgainstConstraints(candidateInput, params, constraints);
+        var check = validateInputAgainstConstraints(candidateInput, params, constraints, {
+          uniqueValues: uniqueRequired,
+          statement: statement,
+          links: paramLinks
+        });
         if (!check.ok) continue;
 
         validRandomCount += 1;
         var randArgs = params.map(function (p) { return candidateInput[p.name]; });
 
         try {
-          var rRefOut = refFn.apply(undefined, __structuredClone(randArgs));
-          var rBruteOut = bruteFn.apply(undefined, __structuredClone(randArgs));
+          var rRefOut = normalizeOutput(refFn.apply(undefined, prepareCallArgs(randArgs)));
+          var rBruteOut = normalizeOutput(bruteFn.apply(undefined, prepareCallArgs(randArgs)));
 
           if (!areOutputsEqual(rRefOut, rBruteOut, anyOrder)) {
             randomMismatches += 1;
@@ -934,7 +1123,11 @@ const VERIFY_TESTS_BODY = `
         options: {
           tier: lSpec.tier,
           targetLength: lSpec.sizeHint,
-          valueMode: lSpec.valueMode
+          valueMode: lSpec.valueMode,
+          treeShape: lSpec.treeShape || '',
+          uniqueValues: Boolean(lSpec.uniqueValues),
+          statement: statement,
+          links: paramLinks
         }
       });
 
@@ -948,7 +1141,8 @@ const VERIFY_TESTS_BODY = `
 
       try {
         var lStart = __perfNow();
-        refFn.apply(undefined, lArgs);
+        var lRawOut = refFn.apply(undefined, prepareCallArgs(lArgs));
+        normalizeOutput(lRawOut);
         var refMs = Math.round(__perfNow() - lStart);
         if (refMs > 2500) {
           warnings.push(
@@ -962,6 +1156,8 @@ const VERIFY_TESTS_BODY = `
           seed: lSpec.seed,
           sizeHint: lSpec.sizeHint,
           valueMode: lSpec.valueMode,
+          treeShape: lSpec.treeShape || '',
+          uniqueValues: Boolean(lSpec.uniqueValues),
           sizeSummary: lSizeSummary,
           cappedFrom: lSpec.cappedFrom != null ? lSpec.cappedFrom : null
         });
@@ -1018,11 +1214,31 @@ const VERIFY_TESTS_BODY = `
   }
 `;
 
-// Pre-assembled templates for helper-free modes; seed/verify assemble on demand
-const DIRECT_WORKER_SCRIPT = buildSandboxedWorkerScript('', CODE_RUNNER_BODY);
-const DRY_RUN_WORKER_SCRIPT = buildSandboxedWorkerScript('', DRY_RUN_BODY);
+// Lazy-assembled worker scripts (so Node unit tests never hit Vite ?raw imports)
+let cachedDirectWorkerScript = null;
+let cachedDryRunWorkerScript = null;
 let cachedSeedWorkerScript = null;
 let cachedVerifyWorkerScript = null;
+
+async function getDirectWorkerScript() {
+  if (!cachedDirectWorkerScript) {
+    cachedDirectWorkerScript = buildSandboxedWorkerScript(
+      await getTreeHelperBundle(),
+      CODE_RUNNER_BODY
+    );
+  }
+  return cachedDirectWorkerScript;
+}
+
+async function getDryRunWorkerScript() {
+  if (!cachedDryRunWorkerScript) {
+    cachedDryRunWorkerScript = buildSandboxedWorkerScript(
+      await getTreeHelperBundle(),
+      DRY_RUN_BODY
+    );
+  }
+  return cachedDryRunWorkerScript;
+}
 
 async function getSeedWorkerScript() {
   if (!cachedSeedWorkerScript) {
@@ -1300,13 +1516,28 @@ async function executeInSandbox({
 
 // ---------- Public execution helpers ----------
 
-export function runCodeInSandbox(
-  { code, functionName = '', args = [] },
+export async function runCodeInSandbox(
+  { code, functionName = '', args = [], params = [], returnType = '' },
   timeoutMs = 3000
 ) {
+  let workerScript;
+  try {
+    workerScript = await getDirectWorkerScript();
+  } catch (err) {
+    return {
+      status: 'error',
+      errorName: 'SandboxError',
+      error:
+        err?.message ||
+        'Could not prepare sandbox helpers. Execution was blocked for safety.',
+      logs: [],
+      runtimeMs: 0,
+    };
+  }
+
   return executeInSandbox({
-    workerScript: DIRECT_WORKER_SCRIPT,
-    payload: { mode: 'direct', code, functionName, args },
+    workerScript,
+    payload: { mode: 'direct', code, functionName, args, params, returnType },
     timeoutMs,
     onTimeout: () => ({
       status: 'timeout',
@@ -1332,7 +1563,9 @@ export async function runSeedTestInSandbox(
     seedTest,
     inputGenerator = '',
     params = [],
+    returnType = '',
     constraints = [],
+    statement = '',
     returnTraceArgs = false,
   },
   timeoutMs = 3000
@@ -1361,7 +1594,9 @@ export async function runSeedTestInSandbox(
       seedTest,
       inputGenerator,
       params,
+      returnType,
       constraints,
+      statement,
       returnTraceArgs,
     },
     timeoutMs,
@@ -1382,13 +1617,30 @@ export async function runSeedTestInSandbox(
   });
 }
 
-export function runDryRunInstrumentedInSandbox(
-  { instrumentedCode, targetName, args = [] },
+export async function runDryRunInstrumentedInSandbox(
+  { instrumentedCode, targetName, args = [], params = [], returnType = '' },
   timeoutMs = 3000
 ) {
+  let workerScript;
+  try {
+    workerScript = await getDryRunWorkerScript();
+  } catch (err) {
+    return {
+      phase: 'done',
+      status: 'error',
+      errorName: 'SandboxError',
+      error:
+        err?.message ||
+        'Could not prepare dry run sandbox helpers. Execution was blocked for safety.',
+      steps: [],
+      truncated: false,
+      runtimeMs: 0,
+    };
+  }
+
   return executeInSandbox({
-    workerScript: DRY_RUN_WORKER_SCRIPT,
-    payload: { instrumentedCode, targetName, args },
+    workerScript,
+    payload: { instrumentedCode, targetName, args, params, returnType },
     timeoutMs,
     onTimeout: () => ({
       phase: 'done',

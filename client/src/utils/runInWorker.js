@@ -15,9 +15,14 @@ export function runCodeInWorker({
   code,
   functionName = '',
   args = [],
+  params = [],
+  returnType = '',
   timeoutMs = EXECUTION_TIMEOUT_MS,
 }) {
-  return runCodeInSandbox({ code, functionName, args }, timeoutMs);
+  return runCodeInSandbox(
+    { code, functionName, args, params, returnType },
+    timeoutMs
+  );
 }
 
 /**
@@ -30,7 +35,9 @@ export function runSeedTestInWorker({
   seedTest,
   inputGenerator = '',
   params = [],
+  returnType = '',
   constraints = [],
+  statement = '',
   returnTraceArgs = false,
   timeoutMs = EXECUTION_TIMEOUT_MS,
 }) {
@@ -41,7 +48,9 @@ export function runSeedTestInWorker({
       seedTest,
       inputGenerator,
       params,
+      returnType,
       constraints,
+      statement,
       returnTraceArgs,
     },
     timeoutMs

@@ -1,14 +1,20 @@
+import TreeDiagram from './TreeDiagram.jsx';
+
 const MAX_ARRAY_PREVIEW = 24;
 const MAX_MATRIX_ROWS = 10;
 const MAX_MATRIX_COLS = 10;
 
 /**
- * Visualizes parsed parameter values (from PLAN.md):
+ * Visualizes parsed parameter values:
+ * - tree as a dark-theme SVG binary tree diagram
  * - int[] / string[] as indexed boxes
  * - int[][] as a 2D matrix grid
  * - primitives as compact typed badges
  */
 export default function ValuePreview({ value, type }) {
+  if (type === 'tree') {
+    return <TreeDiagram levelOrder={value} compact />;
+  }
   if (type === 'int[]' || type === 'string[]') {
     if (!Array.isArray(value) || value.length === 0) {
       return <div className="preview-empty">[ ] empty array</div>;

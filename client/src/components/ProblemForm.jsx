@@ -1,8 +1,17 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { postAiWithProgress } from '../utils/streamAiRequest.js';
+import TreeDiagram from './TreeDiagram.jsx';
 
-const PARAM_TYPES = ['int', 'string', 'boolean', 'int[]', 'string[]', 'int[][]'];
+const PARAM_TYPES = [
+  'int',
+  'string',
+  'boolean',
+  'int[]',
+  'string[]',
+  'int[][]',
+  'tree',
+];
 const ACCEPTED_FILE_TYPES = 'image/png,image/jpeg,image/webp,application/pdf';
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
 
@@ -77,6 +86,7 @@ export default function ProblemForm({
     toConstraintRows(initialValues.constraints)
   );
   const [examples, setExamples] = useState(initialValues.examples || []);
+  const [minusOneNotice, setMinusOneNotice] = useState('');
 
   const hasInitialAdvanced = Boolean(
     initialValues.functionName ||
@@ -154,6 +164,12 @@ export default function ProblemForm({
       setAnyOrder(Boolean(ex.anyOrder));
       setStarterCode(ex.starterCode || '');
       setExamples(ex.examples || []);
+      setMinusOneNotice(
+        ex.minusOneConvertedToNull
+          ? ex.minusOneNotice ||
+              'Detected "-1" as a missing-child marker in your pasted examples and converted it to null (level-order format). Review the converted examples below before saving.'
+          : ''
+      );
 
       setShowFields(true);
       setShowAdvanced(true);
@@ -337,6 +353,40 @@ export default function ProblemForm({
                 ? ` Extracted ${examples.length} example(s) (Example 1 will pre-fill Run).`
                 : ''}{' '}
               Nothing is saved until you click <strong>{submitLabel}</strong>.
+            </div>
+          )}
+
+          {minusOneNotice && (
+            <div className="autofill-examples-review" role="status">
+              <strong>Tree example conversion (-1 &rarr; null)</strong>
+              <span>{minusOneNotice}</span>
+              {examples.length > 0 && (
+                <div className="dynamic-list">
+                  {examples.map((ex, idx) => {
+                    const treeParam = params.find((p) => p.type === 'tree');
+                    const treeVal =
+                      treeParam && Array.isArray(ex.input?.[treeParam.name])
+                        ? ex.input[treeParam.name]
+                        : null;
+                    return (
+                      <div key={idx} className="autofill-example-row">
+                        <div>
+                          <strong>Example {idx + 1}:</strong>{' '}
+                          Input: {JSON.stringify(ex.input)} &rarr; Expected:{' '}
+                          {JSON.stringify(ex.expected)}
+                        </div>
+                        {treeVal && (
+                          <TreeDiagram
+                            levelOrder={treeVal}
+                            label={treeParam.name}
+                            compact
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 

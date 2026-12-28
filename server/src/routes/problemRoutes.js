@@ -6,6 +6,7 @@ import {
   updateProblem,
   saveGeneratedTests,
   deleteProblem,
+  convertProblemToTree,
 } from '../controllers/problemController.js';
 import { optionalAuth, requireAuth } from '../middleware/authMiddleware.js';
 import { problemWriteRateLimiter } from '../middleware/rateLimit.js';
@@ -25,6 +26,12 @@ router.put(
   requireAuth,
   problemWriteRateLimiter,
   saveGeneratedTests
+);
+router.post(
+  '/:slug/convert-to-tree',
+  requireAuth,
+  problemWriteRateLimiter,
+  convertProblemToTree
 );
 
 export default router;

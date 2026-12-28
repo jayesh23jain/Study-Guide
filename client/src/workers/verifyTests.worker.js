@@ -12,13 +12,18 @@
  */
 
 import { areOutputsEqual } from '../utils/compareOutputs.js';
-import { validateInputAgainstConstraints } from '../utils/constraintValidator.js';
+import {
+  detectScalarInTreeLinks,
+  requiresUniqueValues,
+  validateInputAgainstConstraints,
+} from '../utils/constraintValidator.js';
 import {
   buildTierPlan,
   createRng,
   describeInputSize,
   generateTierInput,
 } from '../utils/testTierPlanner.js';
+import { TreeNode, arrayToTree, treeToArray } from '../utils/treeCodec.js';
 
 const RANDOM_TEST_COUNT = 200;
 const MAX_GENERATOR_ATTEMPTS = 600;
@@ -37,9 +42,10 @@ function compileFunction(code, fnName) {
   };
   const factory = new Function(
     'console',
+    'TreeNode',
     `"use strict";\n${code}\n;\nreturn typeof ${fnName} === "function" ? ${fnName} : null;`
   );
-  const fn = factory(silentConsole);
+  const fn = factory(silentConsole, TreeNode);
   if (typeof fn !== 'function') {
     throw new Error(`Function "${fnName}" was not found in generated code.`);
   }
@@ -51,7 +57,9 @@ self.onmessage = (event) => {
     mode = 'full', // 'full' | 'upgrade-only'
     functionName,
     params = [],
+    returnType = '',
     constraints = [],
+    statement = '',
     examples = [],
     existingTests = [],
     anyOrder = false,
@@ -59,6 +67,14 @@ self.onmessage = (event) => {
     bruteForceSolution = '',
     inputGenerator = '',
   } = event.data || {};
+
+  const prepareCallArgs = (rawArgs) =>
+    structuredClone(rawArgs).map((arg, idx) =>
+      params[idx]?.type === 'tree' ? arrayToTree(arg) : arg
+    );
+
+  const normalizeOutput = (rawOut) =>
+    returnType === 'tree' ? treeToArray(rawOut) : rawOut;
 
   try {
     const refFn = compileFunction(referenceSolution, functionName);
@@ -87,8 +103,11 @@ self.onmessage = (event) => {
 
     const { smallEdgeSpecs, largeSeedSpecs, warnings } = buildTierPlan(
       params,
-      constraints
+      constraints,
+      { statement }
     );
+    const uniqueRequired = requiresUniqueValues(constraints, statement);
+    const paramLinks = detectScalarInTreeLinks(params, constraints, statement);
 
     let verified = true;
     const issues = [];
@@ -107,7 +126,7 @@ self.onmessage = (event) => {
       const ex = sourceExamples[i];
       const args = params.map((p) => ex.input?.[p.name]);
       try {
-        const refOut = refFn(...structuredClone(args));
+        const refOut = normalizeOutput(refFn(...prepareCallArgs(args)));
         if (!areOutputsEqual(refOut, ex.expected, anyOrder)) {
           verified = false;
           issues.push(
@@ -140,6 +159,10 @@ self.onmessage = (event) => {
           tier: spec.tier,
           targetLength: spec.sizeHint,
           valueMode: spec.valueMode,
+          treeShape: spec.treeShape || '',
+          uniqueValues: Boolean(spec.uniqueValues),
+          statement,
+          links: paramLinks,
         },
       });
 
@@ -150,9 +173,9 @@ self.onmessage = (event) => {
 
       const args = params.map((p) => generated.input[p.name]);
       try {
-        const refOut = refFn(...structuredClone(args));
+        const refOut = normalizeOutput(refFn(...prepareCallArgs(args)));
         if (bruteFn) {
-          const bruteOut = bruteFn(...structuredClone(args));
+          const bruteOut = normalizeOutput(bruteFn(...prepareCallArgs(args)));
           if (!areOutputsEqual(refOut, bruteOut, anyOrder)) {
             verified = false;
             issues.push(
@@ -194,7 +217,11 @@ self.onmessage = (event) => {
         attempts += 1;
         let candidateInput;
         try {
-          candidateInput = genFn(rng, { tier: 'small', valueMode: 'random' });
+          candidateInput = genFn(rng, {
+            tier: 'small',
+            valueMode: 'random',
+            uniqueValues: uniqueRequired,
+          });
         } catch (err) {
           verified = false;
           issues.push(
@@ -206,7 +233,8 @@ self.onmessage = (event) => {
         const check = validateInputAgainstConstraints(
           candidateInput,
           params,
-          constraints
+          constraints,
+          { uniqueValues: uniqueRequired, statement, links: paramLinks }
         );
         if (!check.ok) continue;
 
@@ -214,8 +242,8 @@ self.onmessage = (event) => {
         const args = params.map((p) => candidateInput[p.name]);
 
         try {
-          const refOut = refFn(...structuredClone(args));
-          const bruteOut = bruteFn(...structuredClone(args));
+          const refOut = normalizeOutput(refFn(...prepareCallArgs(args)));
+          const bruteOut = normalizeOutput(bruteFn(...prepareCallArgs(args)));
 
           if (!areOutputsEqual(refOut, bruteOut, anyOrder)) {
             randomMismatches += 1;
@@ -276,6 +304,10 @@ self.onmessage = (event) => {
           tier: spec.tier,
           targetLength: spec.sizeHint,
           valueMode: spec.valueMode,
+          treeShape: spec.treeShape || '',
+          uniqueValues: Boolean(spec.uniqueValues),
+          statement,
+          links: paramLinks,
         },
       });
 
@@ -291,7 +323,7 @@ self.onmessage = (event) => {
 
       try {
         const startedAt = performance.now();
-        refFn(...args);
+        normalizeOutput(refFn(...prepareCallArgs(args)));
         const refMs = Math.round(performance.now() - startedAt);
         if (refMs > 2500) {
           warnings.push(
@@ -305,6 +337,8 @@ self.onmessage = (event) => {
           seed: spec.seed,
           sizeHint: spec.sizeHint,
           valueMode: spec.valueMode,
+          treeShape: spec.treeShape || '',
+          uniqueValues: Boolean(spec.uniqueValues),
           sizeSummary,
           cappedFrom: spec.cappedFrom ?? null,
         });

@@ -5,6 +5,7 @@ import {
   refundGeminiQuota,
   reserveGeminiQuota,
 } from '../utils/geminiQuota.js';
+import { processAutofillTreeExamples } from '../utils/treeAutofillHelper.js';
 
 const ALLOWED_MIME_TYPES = new Set([
   'image/png',
@@ -17,12 +18,18 @@ const JS_IDENTIFIER_RE = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/;
 // ~10 MB raw file is ~13.7M base64 chars
 const MAX_BASE64_LENGTH = 14_000_000;
 
-function buildStarterCode(functionName, params = []) {
+function buildStarterCode(functionName, params = [], returnType = '') {
+  const usesTree =
+    returnType === 'tree' ||
+    (Array.isArray(params) && params.some((p) => p?.type === 'tree'));
+  const treeHeader = usesTree
+    ? '// Binary tree node: { val, left, right } (TreeNode is available globally; empty tree is null)\n'
+    : '';
   if (functionName && JS_IDENTIFIER_RE.test(functionName)) {
     const argList = params.map((p) => p.name).join(', ');
-    return `function ${functionName}(${argList}) {\n  // Write your solution here\n}\n`;
+    return `${treeHeader}function ${functionName}(${argList}) {\n  // Write your solution here\n}\n`;
   }
-  return `function solve() {\n  // Write your solution here\n}\n`;
+  return `${treeHeader}function solve() {\n  // Write your solution here\n}\n`;
 }
 
 function sanitizeParams(rawParams) {
@@ -233,7 +240,8 @@ export async function extractProblem(req, res, next) {
     const startedAt = Date.now();
 
     const systemPrompt = `Extract a coding problem into JSON for a JavaScript practice app.
-Supported types ONLY: "int", "string", "boolean", "int[]", "string[]", "int[][]".
+Supported types ONLY: "int", "string", "boolean", "int[]", "string[]", "int[][]", "tree".
+Use "tree" ONLY for binary tree inputs/outputs (NEVER for linked lists, N-ary trees, or general graphs).
 Return ONLY valid JSON:
 {
   "title": "Short problem title",
@@ -248,9 +256,10 @@ Return ONLY valid JSON:
   "examples": [{ "input": { "nums": [2,7,11,15] }, "expected": [0,1], "explanation": "" }]
 }
 Rules:
-- Only include numeric min/max/minLength/maxLength when explicitly stated.
+- Only include numeric min/max/minLength/maxLength when explicitly stated (for "tree", minLength/maxLength mean node count bounds and min/max mean Node.val bounds).
 - Only include examples that are actually present in the problem text/image/PDF (use [] if none are given).
-- Every example input object must use exact keys matching params[].name.`;
+- Every example input object must use exact keys matching params[].name.
+- For "tree" examples, always use compressed BFS level-order JSON arrays with null for missing children and [] for an empty tree (never [null]). If the pasted problem states that -1 represents a missing/null child, convert those -1 sentinels to null and trim trailing nulls.`;
 
     const userPrompt = text
       ? `Extract the coding problem from this text${cleanFile ? ' and attached file' : ''}:\n\n${text}`
@@ -287,14 +296,22 @@ Rules:
             .slice(0, 8)
         : [];
       const constraints = sanitizeConstraints(raw.constraints);
-      const examples = sanitizeExamples(raw.examples, params);
+      const rawExamples = sanitizeExamples(raw.examples, params);
+      const cleanStatement = String(raw.statement || text).trim();
+      const treePost = processAutofillTreeExamples({
+        examples: rawExamples,
+        params,
+        returnType,
+        sourceText: text,
+        statement: cleanStatement,
+      });
 
       responder.sendResult({
         durationMs: Date.now() - startedAt,
         quota,
         extracted: {
           title: String(raw.title || 'Untitled Problem').trim(),
-          statement: String(raw.statement || text).trim(),
+          statement: cleanStatement,
           difficulty,
           concepts,
           functionName,
@@ -302,8 +319,10 @@ Rules:
           returnType,
           anyOrder: Boolean(raw.anyOrder),
           constraints,
-          examples,
-          starterCode: buildStarterCode(functionName, params),
+          examples: treePost.examples,
+          minusOneConvertedToNull: treePost.minusOneConvertedToNull,
+          minusOneNotice: treePost.minusOneNotice,
+          starterCode: buildStarterCode(functionName, params, returnType),
         },
       });
     });
@@ -332,7 +351,8 @@ export async function generateStage1Signature(req, res, next) {
     const startedAt = Date.now();
 
     const systemPrompt = `You extract ONLY the function signature, typed parameters, constraints, and stated examples from a coding question. Be concise and fast.
-Supported types ONLY: "int", "string", "boolean", "int[]", "string[]", "int[][]".
+Supported types ONLY: "int", "string", "boolean", "int[]", "string[]", "int[][]", "tree".
+Use "tree" ONLY for binary trees (NEVER for linked lists).
 Return ONLY valid JSON:
 {
   "functionName": "camelCaseJsName",
@@ -344,7 +364,8 @@ Return ONLY valid JSON:
 }
 Rules:
 - Only extract examples explicitly stated in the problem text; if none exist, return "examples": [].
-- Every example input key MUST match params[].name.`;
+- Every example input key MUST match params[].name.
+- For "tree" examples, use compressed BFS level-order JSON arrays with null for missing children and [] for empty (convert -1 missing-child sentinels to null if stated).`;
 
     const userPrompt = `Title: ${problem.title}\n\nStatement:\n${problem.statement}`;
 
@@ -369,7 +390,14 @@ Rules:
         ? String(raw.returnType).trim()
         : '';
       const constraints = sanitizeConstraints(raw.constraints);
-      const examples = sanitizeExamples(raw.examples, params);
+      const rawExamples = sanitizeExamples(raw.examples, params);
+      const treePost = processAutofillTreeExamples({
+        examples: rawExamples,
+        params,
+        returnType,
+        sourceText: problem.statement,
+        statement: problem.statement,
+      });
       const durationMs = Date.now() - startedAt;
 
       responder.sendResult({
@@ -381,8 +409,8 @@ Rules:
           returnType,
           anyOrder: Boolean(raw.anyOrder),
           constraints,
-          examples,
-          starterCode: buildStarterCode(functionName, params),
+          examples: treePost.examples,
+          starterCode: buildStarterCode(functionName, params, returnType),
         },
       });
     });
@@ -416,6 +444,19 @@ export async function generateStage2Tests(req, res, next) {
     }
 
     const startedAt = Date.now();
+    const usesTree =
+      problem.returnType === 'tree' ||
+      params.some((p) => p.type === 'tree');
+
+    const treeRules = usesTree
+      ? `
+5. BINARY TREE RULES (STRICT):
+   - Every parameter of type "tree" is passed to referenceSolution and bruteForceSolution as a TreeNode object ({ val, left, right }) or null (empty tree). NEVER treat a "tree" parameter as an array inside referenceSolution or bruteForceSolution!
+   - If returnType is "tree", referenceSolution and bruteForceSolution MUST return a TreeNode or null (TreeNode class is available globally as \`new TreeNode(val, left, right)\`).
+   - inputGenerator MUST output every "tree" parameter as a compressed BFS level-order JSON array with null for missing children and [] for an empty tree (NEVER use -1 for null, and NEVER return TreeNode objects from generateInput!).
+   - Respect \`options.treeShape\` ("empty", "single", "balanced", "left-skewed", "right-skewed") and \`options.uniqueValues\` (all non-null node values strictly distinct when true).
+   - Respect ALL cross-parameter links: if another parameter (such as B, target, p, q, or start) must exist in tree A, pick its value from tree A's actual generated non-null node values!`
+      : '';
 
     const systemPrompt = `Generate a JavaScript test verification bundle for a browser Web Worker (strict mode, no imports, no external libs).
 Return ONLY valid JSON:
@@ -426,12 +467,12 @@ Return ONLY valid JSON:
 }
 Rules:
 1. Both solutions MUST declare exact function name "${problem.functionName}" with params (${params.map((p) => p.name).join(', ')}) and must not mutate inputs. referenceSolution must be optimal enough to handle maximum constraint sizes (e.g. n = 100,000+) within 3 seconds.
-2. inputGenerator MUST declare \`function generateInput(rng, options)\` where \`rng()\` returns [0, 1) and \`options\` is optional: \`{ targetLength?: number, valueMode?: "random" | "all-min" | "all-max", tier?: string }\`.
-   - When \`options\` is omitted or \`tier === "small"\`, generate small inputs (array len <= 10, matrix <= 5x5, string len <= 14) so 200 brute-force runs finish well under 1s.
-   - When \`options.targetLength\` is provided, generate arrays/strings of THAT EXACT length (clamped to constraints) using a fast O(n) loop so large sizes like 100,000 or 700,000 run in milliseconds.
+2. inputGenerator MUST declare \`function generateInput(rng, options)\` where \`rng()\` returns [0, 1) and \`options\` is optional: \`{ targetLength?: number, valueMode?: "random" | "all-min" | "all-max", tier?: string, treeShape?: string, uniqueValues?: boolean }\`.
+   - When \`options\` is omitted or \`tier === "small"\`, generate small inputs (array len <= 10, matrix <= 5x5, string len <= 14, tree nodes <= 12) so 200 brute-force runs finish well under 1s.
+   - When \`options.targetLength\` is provided, generate arrays/strings/trees of THAT EXACT size (clamped to constraints) using a fast O(n) loop so large sizes run in milliseconds.
    - When \`options.valueMode === "all-min"\` or \`"all-max"\`, set numeric values to the constraint's minimum or maximum while still obeying all problem guarantees.
 3. Returned object MUST have exact keys [${params.map((p) => `"${p.name}"`).join(', ')}] matching types and strictly obeying ALL constraints.
-4. Ensure generated inputs always satisfy problem guarantees (e.g. "exactly one valid solution").`;
+4. Ensure generated inputs always satisfy ALL problem guarantees and cross-parameter links (e.g. "exactly one valid solution", or "B is a node value present in tree A").${treeRules}`;
 
     const userPrompt = JSON.stringify(
       {
@@ -507,9 +548,17 @@ export async function generateStage3Easier(req, res, next) {
     }
 
     const startedAt = Date.now();
+    const origUsesTree =
+      problem.returnType === 'tree' ||
+      (Array.isArray(problem.params) &&
+        problem.params.some((p) => p?.type === 'tree'));
+
+    const treeWarmupRule = origUsesTree
+      ? '\n- Because the original problem is a binary tree problem, make this warm-up a simpler binary tree problem using type "tree": referenceSolution & bruteForceSolution take TreeNode objects ({ val, left, right } or null; TreeNode is global), while examples and inputGenerator output compressed BFS level-order JSON arrays using null for missing children ([] for empty, never -1 for null). Respect any cross-parameter links (e.g. if a target value must exist in the tree, pick it from the tree).'
+      : '';
 
     const systemPrompt = `Create ONE simpler warm-up JavaScript coding problem that teaches a core prerequisite concept for the given problem, plus its Web Worker verification bundle.
-Supported types ONLY: "int", "string", "boolean", "int[]", "string[]", "int[][]".
+Supported types ONLY: "int", "string", "boolean", "int[]", "string[]", "int[][]", "tree" (binary trees ONLY; no linked lists).
 Return ONLY valid JSON:
 {
   "title": "Simpler problem title",
@@ -528,7 +577,7 @@ Return ONLY valid JSON:
 Rules:
 - inputGenerator MUST declare \`function generateInput(rng)\` where \`rng()\` returns a float in [0, 1) and \`rng.int(min, max)\` returns an integer in [min, max] inclusive. Do not call any external libraries.
 - Keep generated inputs small so 200 brute-force runs finish well under 1s.
-- Include at least 2 concrete examples whose input keys match params[].name.`;
+- Include at least 2 concrete examples whose input keys match params[].name.${treeWarmupRule}`;
 
     const userPrompt = JSON.stringify(
       {
@@ -592,7 +641,13 @@ Rules:
           anyOrder: Boolean(raw.anyOrder),
           constraints: sanitizeConstraints(raw.constraints),
           examples: sanitizeExamples(raw.examples, epParams),
-          starterCode: buildStarterCode(epFn, epParams),
+          starterCode: buildStarterCode(
+            epFn,
+            epParams,
+            PARAM_TYPES.includes(String(raw.returnType || '').trim())
+              ? String(raw.returnType).trim()
+              : ''
+          ),
           referenceSolution: String(raw.referenceSolution),
           bruteForceSolution: String(raw.bruteForceSolution),
           inputGenerator: String(raw.inputGenerator),

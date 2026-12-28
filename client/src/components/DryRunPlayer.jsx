@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import TreeDiagram from './TreeDiagram.jsx';
 
 // Common index/pointer variable names rendered as live pointers above arrays
 const POINTER_NAMES = new Set([
@@ -48,6 +49,8 @@ function formatSnapInline(snap) {
       return snap.value;
     case 'function':
       return `[fn ${snap.name}]`;
+    case 'TreeNode':
+      return `TreeNode(${snap.val})`;
     case 'Array': {
       const inner = snap.items.slice(0, 10).map(formatSnapInline).join(', ');
       return snap.length > 10
@@ -88,6 +91,8 @@ function getSnapTypeLabel(snap) {
       return `Set(${snap.size})`;
     case 'Object':
       return 'Object';
+    case 'TreeNode':
+      return 'TreeNode';
     case 'string':
       return `string(${snap.length})`;
     default:
@@ -317,6 +322,27 @@ export function DryRunInspector({
   const hasMultipleFrames =
     callStack.length > 1 || steps.some((s) => (s.callStack || []).length > 1);
 
+  // Build nodeId -> pointer variable names from the active call frame's args and current vars
+  const activeTreeNodeMap = new Map();
+  const addNodePointer = (label, snap) => {
+    if (snap?.__kind === 'TreeNode' && snap.nodeId != null) {
+      const existing = activeTreeNodeMap.get(snap.nodeId) || [];
+      if (!existing.includes(label)) {
+        existing.push(label);
+        activeTreeNodeMap.set(snap.nodeId, existing);
+      }
+    }
+  };
+  if (activeFrame?.args) {
+    for (const [k, snap] of Object.entries(activeFrame.args)) {
+      addNodePointer(k, snap);
+    }
+  }
+  for (const [k, snap] of varEntries) {
+    addNodePointer(k, snap);
+  }
+  const treeEntries = Array.isArray(currentStep.trees) ? currentStep.trees : [];
+
   return (
     <div className="dry-inspector-body">
       {dryRunData.status === 'error' && (
@@ -325,6 +351,23 @@ export function DryRunInspector({
           <span>
             {dryRunData.errorName || 'Error'}: {dryRunData.error}
           </span>
+        </div>
+      )}
+
+      {treeEntries.length > 0 && (
+        <div className="dry-section">
+          <div className="result-label">Binary Tree</div>
+          <div className="dry-visual-stack">
+            {treeEntries.map((entry, idx) => (
+              <div key={`${entry.name}-${idx}`} className="dry-card">
+                <TreeDiagram
+                  snapshot={entry.snapshot}
+                  label={entry.name}
+                  activeNodeMap={activeTreeNodeMap}
+                />
+              </div>
+            ))}
+          </div>
         </div>
       )}
 

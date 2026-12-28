@@ -85,11 +85,13 @@ export default function TestInputPanel({
       const text =
         sampleVal !== undefined
           ? JSON.stringify(sampleVal)
-          : p.type === 'int[]'
-            ? '[1, 2, 3]'
-            : p.type === 'int'
-              ? '9'
-              : '"abc"';
+          : p.type === 'tree'
+            ? '[1, 2, 3, null, 4]'
+            : p.type === 'int[]'
+              ? '[1, 2, 3]'
+              : p.type === 'int'
+                ? '9'
+                : '"abc"';
       return `${p.name} = ${text}`;
     })
     .join(', ');

@@ -3603,3 +3603,133 @@ body,
     grid-template-columns: 1fr;
   }
 }
+
+
+/* ---------- Binary Tree SVG Diagrams & Conversion Banners ---------- */
+.tree-diagram-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tree-diagram-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.78rem;
+}
+
+.tree-diagram-label {
+  color: var(--text-bright, #f3f4f6);
+  font-weight: 600;
+}
+
+.tree-diagram-scroll {
+  overflow-x: auto;
+  overflow-y: auto;
+  max-height: 290px;
+  padding: 4px;
+  background: rgba(15, 17, 21, 0.55);
+  border: 1px solid var(--border-subtle, #2e2e32);
+  border-radius: 6px;
+}
+
+.tree-diagram-svg {
+  display: block;
+  margin: 0 auto;
+}
+
+.tree-edge {
+  stroke: #565c67;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+}
+
+.tree-node-circle {
+  fill: #25272d;
+  stroke: #636b78;
+  stroke-width: 1.8;
+  transition: fill 0.14s ease, stroke 0.14s ease;
+}
+
+.tree-node-val {
+  fill: #e8eaed;
+  font-family: var(--font-mono, monospace);
+  font-weight: 600;
+  pointer-events: none;
+  user-select: none;
+}
+
+.tree-node.is-active .tree-node-circle {
+  fill: rgba(255, 107, 107, 0.24);
+  stroke: var(--accent-coral, #ff6b6b);
+  stroke-width: 2.4;
+}
+
+.tree-node-halo {
+  fill: none;
+  stroke: rgba(255, 107, 107, 0.42);
+  stroke-width: 2;
+}
+
+.tree-node.is-active .tree-node-val {
+  fill: #ffffff;
+}
+
+.tree-pointer-text {
+  fill: var(--accent-coral, #ff6b6b);
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.tree-diagram-large {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border-subtle, #2e2e32);
+  font-size: 0.82rem;
+  color: var(--text-main, #d4d4d8);
+}
+
+.convert-tree-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border-radius: 8px;
+  background: rgba(255, 107, 107, 0.08);
+  border: 1px solid rgba(255, 107, 107, 0.35);
+  font-size: 0.85rem;
+}
+
+.convert-tree-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.autofill-examples-review {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(255, 180, 70, 0.08);
+  border: 1px solid rgba(255, 180, 70, 0.4);
+  font-size: 0.84rem;
+}
+
+.autofill-example-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.25);
+  font-family: var(--font-mono, monospace);
+  font-size: 0.8rem;
+}

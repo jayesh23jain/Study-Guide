@@ -646,6 +646,8 @@ export default function StudyRoomPage() {
       code,
       functionName: problem.functionName,
       args,
+      params: problem.params || [],
+      returnType: problem.returnType || '',
     });
 
     if (userExec.status !== 'ok') {
@@ -668,6 +670,8 @@ export default function StudyRoomPage() {
         code: problem.referenceSolution,
         functionName: problem.functionName,
         args,
+        params: problem.params || [],
+        returnType: problem.returnType || '',
       });
       if (refExec.status === 'ok') {
         const passed = areOutputsEqual(
@@ -749,6 +753,8 @@ export default function StudyRoomPage() {
         code,
         functionName: problem.functionName,
         args,
+        params: problem.params || [],
+        returnType: problem.returnType || '',
       });
 
       if (exec.status !== 'ok') {
@@ -793,7 +799,9 @@ export default function StudyRoomPage() {
         seedTest,
         inputGenerator: problem.inputGenerator,
         params: problem.params,
+        returnType: problem.returnType || '',
         constraints: problem.constraints,
+        statement: problem.statement || '',
       });
       if (refExec.status !== 'ok') {
         cases.push({
@@ -816,7 +824,9 @@ export default function StudyRoomPage() {
         seedTest,
         inputGenerator: problem.inputGenerator,
         params: problem.params,
+        returnType: problem.returnType || '',
         constraints: problem.constraints,
+        statement: problem.statement || '',
       });
       const inputDisplay =
         userExec.inputDisplay || refExec.inputDisplay || `Seed #${seedTest.seed}`;

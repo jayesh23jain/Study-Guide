@@ -51,6 +51,8 @@ export async function runDryRunInWorker({
   code,
   functionName = '',
   args = [],
+  params = [],
+  returnType = '',
   timeoutMs = DRY_RUN_TIMEOUT_MS,
   onPhaseChange = null,
 }) {
@@ -68,6 +70,8 @@ export async function runDryRunInWorker({
       instrumentedCode: prep.instrumentedCode,
       targetName: prep.targetName,
       args,
+      params,
+      returnType,
     },
     timeoutMs
   );
