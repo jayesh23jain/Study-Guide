@@ -366,7 +366,9 @@ export default function HistoryPage() {
                         ? 'C++'
                         : attempt.language === 'java'
                           ? 'Java'
-                          : 'JS'}
+                          : attempt.language === 'python'
+                            ? 'Python'
+                            : 'JS'}
                     </span>
                     {!isStudySession && attempt.isActive && (
                       <span className="badge badge-size">Active</span>

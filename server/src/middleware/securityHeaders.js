@@ -50,6 +50,14 @@ export const JAVA_EXEC_SANDBOX_CSP = [
   "frame-ancestors 'self'",
 ].join('; ');
 
+export const PYTHON_EXEC_SANDBOX_CSP = [
+  "default-src 'none'",
+  "script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:",
+  'worker-src blob:',
+  "connect-src 'none'",
+  "frame-ancestors 'self'",
+].join('; ');
+
 export const MAIN_APP_CSP = [
   "default-src 'self'",
   "script-src 'self' blob:",
@@ -95,6 +103,9 @@ export function securityHeaders(req, res, next) {
   } else if (req.path === '/java-exec-sandbox.html') {
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Content-Security-Policy', JAVA_EXEC_SANDBOX_CSP);
+  } else if (req.path === '/python-exec-sandbox.html') {
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Content-Security-Policy', PYTHON_EXEC_SANDBOX_CSP);
   } else {
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Content-Security-Policy', MAIN_APP_CSP);

@@ -1,11 +1,12 @@
 /**
  * Shared language metadata & starter-code registry for the editor and runners.
- * Supports JavaScript (Web Worker), C++ (Clang 22 WASM, gnu++23), and
- * Java (self-hosted teavm-javac).
+ * Supports JavaScript (Web Worker), C++ (Clang 22 WASM, gnu++23),
+ * Java (self-hosted teavm-javac), and Python 3 (self-hosted Pyodide).
  */
 
 import { buildCppStarterCode } from './cppHarness.js';
 import { buildJavaStarterCode } from './javaHarness.js';
+import { buildPythonStarterCode } from './pythonHarness.js';
 
 export const SUPPORTED_LANGUAGES = [
   {
@@ -30,6 +31,14 @@ export const SUPPORTED_LANGUAGES = [
     shortLabel: 'Java',
     monacoLanguage: 'java',
     extension: '.java',
+    supportsDryRun: false,
+  },
+  {
+    id: 'python',
+    label: 'Python 3',
+    shortLabel: 'Python',
+    monacoLanguage: 'python',
+    extension: '.py',
     supportsDryRun: false,
   },
 ];
@@ -59,6 +68,9 @@ export function getStarterCodeForLanguage(problem, lang) {
   }
   if (normalized === 'java') {
     return buildJavaStarterCode(problem);
+  }
+  if (normalized === 'python') {
+    return buildPythonStarterCode(problem);
   }
   return problem?.starterCode || '';
 }

@@ -93,6 +93,16 @@ if (shouldServeClient) {
       },
     })
   );
+  app.use(
+    '/pyodide-assets',
+    express.static(path.join(CLIENT_DIST_DIR, 'pyodide-assets'), {
+      maxAge: '365d',
+      immutable: true,
+      setHeaders(res) {
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+      },
+    })
+  );
   app.use(express.static(CLIENT_DIST_DIR));
   app.get('*', (_req, res) => {
     res.sendFile(CLIENT_INDEX_HTML);

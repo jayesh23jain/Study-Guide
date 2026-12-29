@@ -77,6 +77,7 @@ const LANGUAGE_LABELS = {
   javascript: 'JavaScript',
   cpp: 'C++',
   java: 'Java',
+  python: 'Python 3',
 };
 
 function formatLanguageLabel(lang) {

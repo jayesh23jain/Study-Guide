@@ -6,7 +6,7 @@ import mongoose from 'mongoose';
  * on Save, Submit, and Dry run. Clicking "Start Fresh" archives the previous
  * active attempt (`isActive: false`) and creates a new active attempt.
  */
-export const ATTEMPT_LANGUAGES = ['javascript', 'cpp', 'java'];
+export const ATTEMPT_LANGUAGES = ['javascript', 'cpp', 'java', 'python'];
 
 const attemptSchema = new mongoose.Schema(
   {

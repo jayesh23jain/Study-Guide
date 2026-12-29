@@ -9,7 +9,7 @@ import {
 } from '../utils/spacedRepetition.js';
 
 const ALLOWED_STATUSES = new Set(['in_progress', 'passed', 'failed']);
-const ALLOWED_LANGUAGES = new Set(['javascript', 'cpp', 'java']);
+const ALLOWED_LANGUAGES = new Set(['javascript', 'cpp', 'java', 'python']);
 const MAX_NOTES_LENGTH = 10000;
 const MAX_CODE_LENGTH = 100000;
 const MAX_DRY_RUN_INPUT_BYTES = 50000;

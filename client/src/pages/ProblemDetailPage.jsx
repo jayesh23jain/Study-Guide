@@ -58,6 +58,12 @@ import {
   runCompiledJavaTest,
 } from '../utils/javaRunner.js';
 import {
+  compilePythonSolution,
+  ensurePythonRuntimeReady,
+  isPythonRuntimeReady,
+  runCompiledPythonTest,
+} from '../utils/pythonRunner.js';
+import {
   SUPPORTED_LANGUAGES,
   getFileNameForLanguage,
   getLanguageMeta,
@@ -1049,6 +1055,10 @@ export default function ProblemDetailPage() {
           ensureJavaCompilerReady({
             onProgress: (info) => setCompilerStatus(info),
           }).catch(() => {});
+        } else if (initialLanguage === 'python' && !isPythonRuntimeReady()) {
+          ensurePythonRuntimeReady({
+            onProgress: (info) => setCompilerStatus(info),
+          }).catch(() => {});
         }
 
         // Resolve user-ID-scoped local draft vs server notes by timestamp
@@ -1286,6 +1296,16 @@ export default function ProblemDetailPage() {
           phase: 'error',
           percent: 0,
           message: err.message || 'Failed to load Java compiler.',
+        });
+      });
+    } else if (nextLang === 'python') {
+      ensurePythonRuntimeReady({
+        onProgress: (info) => setCompilerStatus(info),
+      }).catch((err) => {
+        setCompilerStatus({
+          phase: 'error',
+          percent: 0,
+          message: err.message || 'Failed to load Python 3 runtime.',
         });
       });
     } else {
@@ -1588,11 +1608,16 @@ export default function ProblemDetailPage() {
     setBottomTab('result');
     setMobilePane('results');
 
-    // ---------- Compiled language Run (C++23 / Java TeaVM: compile once, 3s air-gapped worker) ----------
-    if (language === 'cpp' || language === 'java') {
+    // ---------- Compiled / WASM language Run (C++23 / Java TeaVM / Python 3 Pyodide) ----------
+    if (language === 'cpp' || language === 'java' || language === 'python') {
       const isJava = language === 'java';
-      const langShort = isJava ? 'Java' : 'C++';
-      const compileLabel = isJava ? 'Compiling Java (TeaVM)...' : 'Compiling C++ (gnu++23)...';
+      const isPython = language === 'python';
+      const langShort = isPython ? 'Python' : isJava ? 'Java' : 'C++';
+      const compileLabel = isPython
+        ? 'Checking Python 3 syntax...'
+        : isJava
+          ? 'Compiling Java (TeaVM)...'
+          : 'Compiling C++ (gnu++23)...';
 
       if (!hasTypedParams || !problem.functionName) {
         setRunResult({
@@ -1645,25 +1670,34 @@ export default function ProblemDetailPage() {
         ? [{ input: inputObj, ...(hasExpected ? { expected: expectedVal } : {}) }]
         : [];
 
-      const compiled = isJava
-        ? await compileJavaSolution({
+      const compiled = isPython
+        ? await compilePythonSolution({
             code,
             problem,
-            extraCases,
             onProgress: (info) => {
               setCompilerStatus(info);
               setRunningMessage(info.message || compileLabel);
             },
           })
-        : await compileCppSolution({
-            code,
-            problem,
-            extraCases,
-            onProgress: (info) => {
-              setCompilerStatus(info);
-              setRunningMessage(info.message || compileLabel);
-            },
-          });
+        : isJava
+          ? await compileJavaSolution({
+              code,
+              problem,
+              extraCases,
+              onProgress: (info) => {
+                setCompilerStatus(info);
+                setRunningMessage(info.message || compileLabel);
+              },
+            })
+          : await compileCppSolution({
+              code,
+              problem,
+              extraCases,
+              onProgress: (info) => {
+                setCompilerStatus(info);
+                setRunningMessage(info.message || compileLabel);
+              },
+            });
 
       if (!compiled.ok) {
         setLastFailedTest({
@@ -1687,22 +1721,28 @@ export default function ProblemDetailPage() {
         return;
       }
 
-      setRunningMessage(`Running compiled ${langShort} in sandbox (3s timeout)...`);
-      const compiledExec = isJava
-        ? await runCompiledJavaTest({
-            wasmBytes: compiled.wasmBytes,
-            runtimeJsText: compiled.runtimeJsText,
-            params: problem.params || [],
+      setRunningMessage(`Running ${langShort} in sandbox (3s timeout)...`);
+      const compiledExec = isPython
+        ? await runCompiledPythonTest({
+            problem,
             args,
-            expected: hasExpected ? expectedVal : undefined,
-            hasExpected,
+            userCode: code,
           })
-        : await runCompiledCppTest({
-            wasmBytes: compiled.wasmBytes,
-            params: problem.params || [],
-            args,
-            expected: hasExpected ? expectedVal : undefined,
-          });
+        : isJava
+          ? await runCompiledJavaTest({
+              wasmBytes: compiled.wasmBytes,
+              runtimeJsText: compiled.runtimeJsText,
+              params: problem.params || [],
+              args,
+              expected: hasExpected ? expectedVal : undefined,
+              hasExpected,
+            })
+          : await runCompiledCppTest({
+              wasmBytes: compiled.wasmBytes,
+              params: problem.params || [],
+              args,
+              expected: hasExpected ? expectedVal : undefined,
+            });
 
       if (compiledExec.status !== 'ok') {
         setLastFailedTest({
@@ -1909,13 +1949,20 @@ export default function ProblemDetailPage() {
     const cases = [];
     let submitCompileMs = undefined;
 
-    // ---------- Compiled language Submit (C++23 / Java TeaVM): compile ONCE, run ALL tests (3s/test) ----------
-    if (submittedLanguage === 'cpp' || submittedLanguage === 'java') {
+    // ---------- Compiled / WASM Submit (C++23 / Java TeaVM / Python 3 Pyodide): compile ONCE, 3s/test ----------
+    if (
+      submittedLanguage === 'cpp' ||
+      submittedLanguage === 'java' ||
+      submittedLanguage === 'python'
+    ) {
       const isJava = submittedLanguage === 'java';
-      const langShort = isJava ? 'Java' : 'C++';
-      const compileLabel = isJava
-        ? 'Compiling Java (TeaVM)...'
-        : 'Compiling C++ (gnu++23)...';
+      const isPython = submittedLanguage === 'python';
+      const langShort = isPython ? 'Python' : isJava ? 'Java' : 'C++';
+      const compileLabel = isPython
+        ? 'Checking Python 3 syntax...'
+        : isJava
+          ? 'Compiling Java (TeaVM)...'
+          : 'Compiling C++ (gnu++23)...';
 
       // 1. Pre-generate seed inputs + expected values via JS referenceSolution in /sandbox.html
       const preparedSeeds = [];
@@ -1951,25 +1998,34 @@ export default function ProblemDetailPage() {
       }
 
       // 2. Compile ONCE
-      const compiled = isJava
-        ? await compileJavaSolution({
+      const compiled = isPython
+        ? await compilePythonSolution({
             code: submittedCode,
             problem,
-            extraCases: extraCasesForWidths,
             onProgress: (info) => {
               setCompilerStatus(info);
               setRunningMessage(info.message || compileLabel);
             },
           })
-        : await compileCppSolution({
-            code: submittedCode,
-            problem,
-            extraCases: extraCasesForWidths,
-            onProgress: (info) => {
-              setCompilerStatus(info);
-              setRunningMessage(info.message || compileLabel);
-            },
-          });
+        : isJava
+          ? await compileJavaSolution({
+              code: submittedCode,
+              problem,
+              extraCases: extraCasesForWidths,
+              onProgress: (info) => {
+                setCompilerStatus(info);
+                setRunningMessage(info.message || compileLabel);
+              },
+            })
+          : await compileCppSolution({
+              code: submittedCode,
+              problem,
+              extraCases: extraCasesForWidths,
+              onProgress: (info) => {
+                setCompilerStatus(info);
+                setRunningMessage(info.message || compileLabel);
+              },
+            });
 
       if (!compiled.ok) {
         setLastFailedTest({
@@ -2020,21 +2076,27 @@ export default function ProblemDetailPage() {
         setRunningMessage(
           `Running ${langShort} test ${doneCount} / ${totalToRun} (${label})...`
         );
-        const exec = isJava
-          ? await runCompiledJavaTest({
-              wasmBytes: compiled.wasmBytes,
-              runtimeJsText: compiled.runtimeJsText,
-              params: problem.params || [],
+        const exec = isPython
+          ? await runCompiledPythonTest({
+              problem,
               args,
-              expected: test.expected,
-              hasExpected: true,
+              userCode: submittedCode,
             })
-          : await runCompiledCppTest({
-              wasmBytes: compiled.wasmBytes,
-              params: problem.params || [],
-              args,
-              expected: test.expected,
-            });
+          : isJava
+            ? await runCompiledJavaTest({
+                wasmBytes: compiled.wasmBytes,
+                runtimeJsText: compiled.runtimeJsText,
+                params: problem.params || [],
+                args,
+                expected: test.expected,
+                hasExpected: true,
+              })
+            : await runCompiledCppTest({
+                wasmBytes: compiled.wasmBytes,
+                params: problem.params || [],
+                args,
+                expected: test.expected,
+              });
 
         if (exec.status !== 'ok') {
           cases.push({
@@ -2102,21 +2164,27 @@ export default function ProblemDetailPage() {
           `Running ${langShort} test ${doneCount} / ${totalToRun} (${seedTest.label})...`
         );
 
-        const userExec = isJava
-          ? await runCompiledJavaTest({
-              wasmBytes: compiled.wasmBytes,
-              runtimeJsText: compiled.runtimeJsText,
-              params: problem.params || [],
+        const userExec = isPython
+          ? await runCompiledPythonTest({
+              problem,
               args: refExec.traceArgs,
-              expected: refExec.result,
-              hasExpected: true,
+              userCode: submittedCode,
             })
-          : await runCompiledCppTest({
-              wasmBytes: compiled.wasmBytes,
-              params: problem.params || [],
-              args: refExec.traceArgs,
-              expected: refExec.result,
-            });
+          : isJava
+            ? await runCompiledJavaTest({
+                wasmBytes: compiled.wasmBytes,
+                runtimeJsText: compiled.runtimeJsText,
+                params: problem.params || [],
+                args: refExec.traceArgs,
+                expected: refExec.result,
+                hasExpected: true,
+              })
+            : await runCompiledCppTest({
+                wasmBytes: compiled.wasmBytes,
+                params: problem.params || [],
+                args: refExec.traceArgs,
+                expected: refExec.result,
+              });
 
         if (userExec.status !== 'ok') {
           cases.push({
@@ -3662,7 +3730,7 @@ export default function ProblemDetailPage() {
           </div>
         )}
 
-        {(language === 'cpp' || language === 'java') &&
+        {(language === 'cpp' || language === 'java' || language === 'python') &&
           compilerStatus &&
           compilerStatus.phase !== 'ready' && (
             <div

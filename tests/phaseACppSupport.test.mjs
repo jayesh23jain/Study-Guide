@@ -252,7 +252,7 @@ test('7. Sandbox CSP, opaque isolation, and main app CSP remain strict', () => {
 });
 
 test('8. Backend models, hints, explanations, gitignore, and licenses support C++', async () => {
-  assert.deepEqual(ATTEMPT_LANGUAGES, ['javascript', 'cpp', 'java']);
+  assert.deepEqual(ATTEMPT_LANGUAGES, ['javascript', 'cpp', 'java', 'python']);
   assert.equal(Attempt.schema.path('language').options.default, 'javascript');
   assert.equal(Attempt.schema.path('passedLanguage').options.default, 'javascript');
   assert.equal(StudyRoom.schema.path('language').options.default, 'javascript');

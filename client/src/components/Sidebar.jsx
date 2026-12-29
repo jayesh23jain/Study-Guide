@@ -293,6 +293,9 @@ export default function Sidebar({ loading, health, error, onRecheckHealth }) {
                 <strong>TeaVM &amp; teavm-javac (Java WASM)</strong> — Apache-2.0 (with OpenJDK <code>javac</code> under GPL-2.0 WITH Classpath-exception-2.0)
               </li>
               <li>
+                <strong>Pyodide (Python 3.14 WASM)</strong> — MPL-2.0 (with CPython &amp; stdlib under PSF-2.0)
+              </li>
+              <li>
                 <strong>Monaco Editor, Babel Standalone, Yjs, React</strong> — MIT License
               </li>
             </ul>

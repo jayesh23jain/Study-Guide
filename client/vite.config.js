@@ -18,9 +18,11 @@ const TEAVM_PROTO_SRC = path.resolve(
   __dirname,
   '../prototype/java-cpp-wasm/teavm-assets'
 );
+const PYODIDE_PKG_SRC = path.resolve(__dirname, 'node_modules/pyodide');
 
 const MIME_BY_EXT = {
   '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.ttf': 'font/ttf',
   '.woff': 'font/woff',
@@ -31,6 +33,7 @@ const MIME_BY_EXT = {
   '.wasm': 'application/wasm',
   '.gz': 'application/octet-stream',
   '.bin': 'application/octet-stream',
+  '.zip': 'application/zip',
 };
 
 const DEV_SANDBOX_CSP = [
@@ -66,6 +69,14 @@ const DEV_JAVA_COMPILE_SANDBOX_CSP = [
 ].join('; ');
 
 const DEV_JAVA_EXEC_SANDBOX_CSP = [
+  "default-src 'none'",
+  "script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:",
+  'worker-src blob:',
+  "connect-src 'none'",
+  "frame-ancestors 'self'",
+].join('; ');
+
+const DEV_PYTHON_EXEC_SANDBOX_CSP = [
   "default-src 'none'",
   "script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:",
   'worker-src blob:',
@@ -269,6 +280,68 @@ function selfHostedTeavmPlugin() {
   };
 }
 
+/**
+ * Serves self-hosted Pyodide (CPython 3.14 WASM) core assets from `/pyodide-assets/`
+ * during Vite dev and copies them into `client/dist/pyodide-assets/` during `vite build`
+ * (from `node_modules/pyodide`, never committed to git).
+ */
+function selfHostedPyodidePlugin() {
+  let outDir = path.resolve(__dirname, 'dist');
+  const PYODIDE_FILES = [
+    'pyodide.mjs',
+    'pyodide.asm.mjs',
+    'pyodide.asm.wasm',
+    'python_stdlib.zip',
+    'pyodide-lock.json',
+  ];
+
+  function resolvePyodideFile(relUrl) {
+    const clean = decodeURIComponent(String(relUrl || '/').split('?')[0]).replace(
+      /^\/+/,
+      ''
+    );
+    if (!PYODIDE_FILES.includes(clean)) return null;
+    const full = path.resolve(PYODIDE_PKG_SRC, clean);
+    if (!full.startsWith(PYODIDE_PKG_SRC + path.sep)) return null;
+    return full;
+  }
+
+  return {
+    name: 'study-guide-self-hosted-pyodide',
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir);
+    },
+    configureServer(server) {
+      server.middlewares.use('/pyodide-assets', (req, res, next) => {
+        const target = resolvePyodideFile(req.url);
+        if (!target || !fs.existsSync(target)) return next();
+        const ext = path.extname(target).toLowerCase();
+        res.setHeader(
+          'Content-Type',
+          MIME_BY_EXT[ext] || 'application/octet-stream'
+        );
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        fs.createReadStream(target).pipe(res);
+      });
+    },
+    closeBundle() {
+      const destRoot = path.join(outDir, 'pyodide-assets');
+      fs.rmSync(destRoot, { recursive: true, force: true });
+      fs.mkdirSync(destRoot, { recursive: true });
+      for (const fileName of PYODIDE_FILES) {
+        const srcFull = resolvePyodideFile(fileName);
+        if (!srcFull || !fs.existsSync(srcFull)) {
+          throw new Error(
+            `Pyodide asset missing (${fileName}). Ensure pyodide is installed in client/.`
+          );
+        }
+        fs.copyFileSync(srcFull, path.join(destRoot, fileName));
+      }
+    },
+  };
+}
+
 function securityHeadersDevPlugin() {
   return {
     name: 'study-guide-security-headers',
@@ -303,6 +376,9 @@ function securityHeadersDevPlugin() {
         } else if (pathname === '/java-exec-sandbox.html') {
           res.setHeader('X-Frame-Options', 'SAMEORIGIN');
           res.setHeader('Content-Security-Policy', DEV_JAVA_EXEC_SANDBOX_CSP);
+        } else if (pathname === '/python-exec-sandbox.html') {
+          res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+          res.setHeader('Content-Security-Policy', DEV_PYTHON_EXEC_SANDBOX_CSP);
         } else {
           res.setHeader('X-Frame-Options', 'DENY');
           res.setHeader('Content-Security-Policy', DEV_MAIN_CSP);
@@ -320,6 +396,7 @@ export default defineConfig({
     selfHostedMonacoPlugin(),
     selfHostedClangPlugin(),
     selfHostedTeavmPlugin(),
+    selfHostedPyodidePlugin(),
     securityHeadersDevPlugin(),
   ],
   resolve: {

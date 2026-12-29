@@ -1,0 +1,734 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Python 3 Air-Gapped Execution Sandbox</title>
+  </head>
+  <body>
+    <script>
+      /**
+       * Completely air-gapped opaque-origin iframe for Pyodide (CPython 3.14 WASM):
+       * - sandbox="allow-scripts" (NO allow-same-origin -> null origin, zero storage/cookies/JWT)
+       * - CSP: connect-src 'none' (ZERO real network access!)
+       * - Receives cached `/pyodide-assets/*` ArrayBuffers from parent via postMessage
+       *   and retains a private iframe-side copy so if a user infinite loop triggers
+       *   worker.terminate() at 3s, a fresh Pyodide Module Worker respawns cleanly
+       *   without re-fetching anything from the parent or network.
+       * - Compiles user code once per Run/Submit via Python `compile(code, 'solution.py', 'exec')`,
+       *   runs each test in an isolated namespace with TreeNode conversion & cycle detection,
+       *   and frames return values with a fresh 128-bit random marker.
+       */
+      (function () {
+        'use strict';
+
+        let cachedBuffers = null;
+        let worker = null;
+        let workerReady = false;
+        let workerBusy = false;
+        let currentPending = null;
+        let lastPreparedCode = '';
+        let lastPreparedFn = '';
+
+        const EXEC_WORKER_SOURCE = `
+          'use strict';
+
+          let pyodide = null;
+          let stdoutLines = [];
+          let capturingStdout = false;
+          const MAX_STDOUT_CHARS = 256 * 1024;
+          let stdoutChars = 0;
+
+          const VIRTUAL_BASE = 'https://pyodide-assets.invalid/';
+
+          const PYTHON_HARNESS_CODE = [
+            'import io, json, sys, traceback',
+            'from collections import deque',
+            '',
+            '_SG_BLOCKED_PREFIXES = (',
+            '    "js", "pyodide_js", "pyodide_http",',
+            '    "socket", "_socket", "ssl", "_ssl",',
+            '    "urllib", "http", "ftplib", "smtplib", "poplib", "imaplib", "xmlrpc",',
+            '    "subprocess", "multiprocessing", "threading", "_thread", "concurrent",',
+            '    "ctypes", "_ctypes", "webbrowser",',
+            ')',
+            '',
+            'class _SgSandboxImportBlocker:',
+            '    def find_spec(self, fullname, path=None, target=None):',
+            '        root = fullname.split(".")[0]',
+            '        if root in _SG_BLOCKED_PREFIXES or fullname in _SG_BLOCKED_PREFIXES:',
+            '            raise PermissionError(',
+            '                "Unsupported in browser Python sandbox: module " + fullname + " is disabled for security."',
+            '            )',
+            '        return None',
+            '',
+            'sys.meta_path.insert(0, _SgSandboxImportBlocker())',
+            '',
+            'class TreeNode:',
+            '    def __init__(self, val=0, left=None, right=None):',
+            '        self.val = val',
+            '        self.left = left',
+            '        self.right = right',
+            '',
+            'def _sg_build_tree(arr):',
+            '    if not arr or arr[0] is None:',
+            '        return None',
+            '    root = TreeNode(arr[0])',
+            '    q = deque([root])',
+            '    i = 1',
+            '    n = len(arr)',
+            '    while q and i < n:',
+            '        cur = q.popleft()',
+            '        if arr[i] is not None:',
+            '            cur.left = TreeNode(arr[i])',
+            '            q.append(cur.left)',
+            '        i += 1',
+            '        if i < n:',
+            '            if arr[i] is not None:',
+            '                cur.right = TreeNode(arr[i])',
+            '                q.append(cur.right)',
+            '            i += 1',
+            '    return root',
+            '',
+            'def _sg_serialize_tree(root):',
+            '    if root is None:',
+            '        return []',
+            '    visited = set()',
+            '    out = []',
+            '    q = deque([root])',
+            '    MAX_NODES = 1500000',
+            '    while q:',
+            '        cur = q.popleft()',
+            '        if cur is None:',
+            '            out.append(None)',
+            '            continue',
+            '        nid = id(cur)',
+            '        if nid in visited:',
+            '            raise ValueError("Cycle detected in returned binary tree — cannot serialize to level-order array.")',
+            '        visited.add(nid)',
+            '        if len(visited) > MAX_NODES:',
+            '            raise ValueError("Returned binary tree exceeds maximum node limit.")',
+            '        out.append(cur.val)',
+            '        q.append(cur.left)',
+            '        q.append(cur.right)',
+            '    while out and out[-1] is None:',
+            '        out.pop()',
+            '    return out',
+            '',
+            '_sg_compiled_code = None',
+            '_sg_user_defined_treenode = False',
+            '',
+            'def _sg_prepare(user_code):',
+            '    global _sg_compiled_code, _sg_user_defined_treenode',
+            '    _sg_compiled_code = None',
+            '    _sg_user_defined_treenode = ("class TreeNode" in user_code)',
+            '    try:',
+            '        _sg_compiled_code = compile(user_code, "solution.py", "exec")',
+            '        return json.dumps({"ok": True})',
+            '    except SyntaxError as e:',
+            '        line_part = ("Line " + str(e.lineno) + ": ") if e.lineno else ""',
+            '        msg = line_part + (e.msg or str(e))',
+            '        if e.text:',
+            '            msg += chr(10) + e.text.rstrip()',
+            '        return json.dumps({"ok": False, "errorName": "SyntaxError", "error": msg})',
+            '    except Exception as e:',
+            '        return json.dumps({"ok": False, "errorName": type(e).__name__, "error": str(e)})',
+            '',
+            'def _sg_normalize_value(val, return_type):',
+            '    if return_type == "tree":',
+            '        if val is None or isinstance(val, TreeNode) or (hasattr(val, "val") and hasattr(val, "left") and hasattr(val, "right")):',
+            '            return _sg_serialize_tree(val)',
+            '        if isinstance(val, list):',
+            '            return val',
+            '        raise TypeError("Expected TreeNode or None return value, got " + type(val).__name__)',
+            '    if isinstance(val, tuple):',
+            '        return [_sg_normalize_value(x, "") for x in val]',
+            '    if isinstance(val, list):',
+            '        return [_sg_normalize_value(x, "") for x in val]',
+            '    return val',
+            '',
+            'def _sg_run_test(args_json, param_types_json, return_type, fn_name, marker):',
+            '    if _sg_compiled_code is None:',
+            '        return json.dumps({"status": "error", "errorName": "CompileError", "error": "Python code is not compiled.", "logs": []})',
+            '    raw_args = json.loads(args_json)',
+            '    param_types = json.loads(param_types_json)',
+            '    call_args = []',
+            '    for i, a in enumerate(raw_args):',
+            '        ptype = param_types[i] if i < len(param_types) else ""',
+            '        if ptype == "tree":',
+            '            call_args.append(_sg_build_tree(a))',
+            '        else:',
+            '            call_args.append(a)',
+            '    ns = {"__name__": "__main__"}',
+            '    if not _sg_user_defined_treenode:',
+            '        ns["TreeNode"] = TreeNode',
+            '    buf = io.StringIO()',
+            '    old_stdout = sys.stdout',
+            '    old_stderr = sys.stderr',
+            '    err_buf = io.StringIO()',
+            '    sys.stdout = buf',
+            '    sys.stderr = err_buf',
+            '    try:',
+            '        exec(_sg_compiled_code, ns)',
+            '        fn = ns.get(fn_name)',
+            '        if not callable(fn):',
+            '            sol_cls = ns.get("Solution")',
+            '            if isinstance(sol_cls, type) and hasattr(sol_cls, fn_name):',
+            '                fn = getattr(sol_cls(), fn_name)',
+            '        if not callable(fn):',
+            '            raise NameError("Function " + fn_name + " is not defined. Keep def " + fn_name + "(...) in your solution.")',
+            '        res = fn(*call_args)',
+            '        norm = _sg_normalize_value(res, return_type)',
+            '        envelope = marker + ":RESULT:" + json.dumps(norm) + ":" + marker + ":END"',
+            '        out_text = buf.getvalue()',
+            '        logs = out_text.rstrip(chr(13) + chr(10)).splitlines() if out_text.strip(chr(13) + chr(10)) else []',
+            '        return json.dumps({"status": "ok", "envelope": envelope, "logs": logs})',
+            '    except Exception as e:',
+            '        out_text = buf.getvalue()',
+            '        logs = out_text.rstrip(chr(13) + chr(10)).splitlines() if out_text.strip(chr(13) + chr(10)) else []',
+            '        tb_lines = traceback.format_exception(type(e), e, e.__traceback__)',
+            '        filtered = [ln for ln in tb_lines if "<string>" not in ln and "_sg_run_test" not in ln]',
+            '        msg = "".join(filtered).strip() or (type(e).__name__ + ": " + str(e))',
+            '        return json.dumps({"status": "error", "errorName": type(e).__name__, "error": msg, "logs": logs})',
+            '    finally:',
+            '        sys.stdout = old_stdout',
+            '        sys.stderr = old_stderr',
+          ].join(String.fromCharCode(10));
+
+          function lockdownWorkerGlobals() {
+            const blocked = [
+              'fetch', 'XMLHttpRequest', 'WebSocket', 'EventSource',
+              'BroadcastChannel', 'MessageChannel', 'MessagePort',
+              'Worker', 'SharedWorker', 'indexedDB', 'caches',
+              'localStorage', 'sessionStorage', 'openDatabase', 'importScripts'
+            ];
+            let cur = self;
+            while (cur && cur !== Object.prototype) {
+              for (const name of blocked) {
+                try {
+                  Object.defineProperty(cur, name, {
+                    value: undefined, writable: false, configurable: false, enumerable: false
+                  });
+                } catch (_) {}
+              }
+              try { cur = Object.getPrototypeOf(cur); } catch (_) { break; }
+            }
+          }
+
+          self.onmessage = async (event) => {
+            const msg = event.data || {};
+
+            if (msg.type === 'init') {
+              if (pyodide) {
+                self.postMessage({ type: 'inited', ok: true });
+                return;
+              }
+              try {
+                const buffers = msg.buffers || {};
+                const pyodideMjsBuf = buffers['pyodide.mjs'];
+                const asmMjsBuf = buffers['pyodide.asm.mjs'];
+                const asmWasmBuf = buffers['pyodide.asm.wasm'];
+                const stdlibBuf = buffers['python_stdlib.zip'];
+                const lockBuf = buffers['pyodide-lock.json'];
+                if (!pyodideMjsBuf || !asmMjsBuf || !asmWasmBuf || !stdlibBuf || !lockBuf) {
+                  throw new Error('Missing one or more Pyodide runtime assets.');
+                }
+
+                // Virtual in-memory fetch ONLY for VIRTUAL_BASE (zero real network!)
+                self.fetch = async function virtualPyodideFetch(input) {
+                  const url =
+                    typeof input === 'string'
+                      ? input
+                      : input && typeof input.url === 'string'
+                        ? input.url
+                        : String(input || '');
+                  if (!url.startsWith(VIRTUAL_BASE)) {
+                    throw new TypeError('Network access disabled inside Python sandbox.');
+                  }
+                  let rel = url.slice(VIRTUAL_BASE.length);
+                  while (rel.startsWith('/')) rel = rel.slice(1);
+                  const buf = buffers[rel];
+                  if (!buf) {
+                    return new Response('Not found: ' + rel, { status: 404 });
+                  }
+                  const contentType = rel.endsWith('.wasm')
+                    ? 'application/wasm'
+                    : rel.endsWith('.json')
+                      ? 'application/json'
+                      : rel.endsWith('.zip')
+                        ? 'application/zip'
+                        : 'application/javascript';
+                  return new Response(buf.slice(0), {
+                    status: 200,
+                    headers: { 'Content-Type': contentType }
+                  });
+                };
+
+                // Disable importScripts before evaluating pyodide.mjs so its classic-worker check
+                // passes cleanly inside an opaque null-origin sandboxed iframe
+                try {
+                  self.importScripts = undefined;
+                } catch (_) {}
+
+                const pyodideMjsText = new TextDecoder('utf-8').decode(new Uint8Array(pyodideMjsBuf));
+                const pyExportIdx = pyodideMjsText.lastIndexOf('export{');
+                const pyBody =
+                  pyExportIdx >= 0
+                    ? pyodideMjsText.slice(0, pyExportIdx) + ';return { loadPyodide: dt, version: U };'
+                    : pyodideMjsText;
+                const pyodideMod = new Function(pyBody)();
+
+                const asmMjsText = new TextDecoder('utf-8').decode(new Uint8Array(asmMjsBuf));
+                const asmExportIdx = asmMjsText.lastIndexOf('export default _createPyodideModule');
+                const asmNoExport =
+                  asmExportIdx >= 0
+                    ? asmMjsText.slice(0, asmExportIdx) + ';return _createPyodideModule;'
+                    : asmMjsText;
+                const asmBody = asmNoExport
+                  .split('import.meta.url')
+                  .join(JSON.stringify(VIRTUAL_BASE + 'pyodide.asm.mjs'));
+                const createPyodideModule = new Function(asmBody)();
+
+                const lockText = new TextDecoder('utf-8').decode(new Uint8Array(lockBuf));
+                const lockJson = JSON.parse(lockText);
+
+                pyodide = await pyodideMod.loadPyodide({
+                  indexURL: VIRTUAL_BASE,
+                  createPyodideModule,
+                  lockFileContents: lockJson,
+                  jsglobals: Object.create(null),
+                  stdout(line) {
+                    if (capturingStdout && stdoutChars < MAX_STDOUT_CHARS) {
+                      stdoutChars += String(line).length;
+                      stdoutLines.push(String(line));
+                    }
+                  },
+                  stderr() {}
+                });
+
+                // Install Python harness + import blocker BEFORE any user code runs
+                pyodide.runPython(PYTHON_HARNESS_CODE);
+
+                // Wipe JS network/storage/worker globals AFTER Pyodide finished booting
+                lockdownWorkerGlobals();
+
+                self.postMessage({ type: 'inited', ok: true });
+              } catch (err) {
+                pyodide = null;
+                self.postMessage({
+                  type: 'inited',
+                  ok: false,
+                  error: (err && err.message) || String(err)
+                });
+              }
+              return;
+            }
+
+            if (msg.type === 'prepare') {
+              const { runId, code = '' } = msg;
+              const startedAt = performance.now();
+              try {
+                if (!pyodide) {
+                  throw new Error('Python runtime is not initialized.');
+                }
+                const prepareFn = pyodide.globals.get('_sg_prepare');
+                const resJson = prepareFn(String(code));
+                const parsed = JSON.parse(String(resJson));
+                self.postMessage({
+                  type: 'prepared',
+                  runId,
+                  ok: Boolean(parsed.ok),
+                  errorName: parsed.errorName || '',
+                  error: parsed.error || '',
+                  compileMs: Math.round((performance.now() - startedAt) * 100) / 100
+                });
+              } catch (err) {
+                self.postMessage({
+                  type: 'prepared',
+                  runId,
+                  ok: false,
+                  errorName: 'CompileError',
+                  error: (err && err.message) || String(err),
+                  compileMs: Math.round((performance.now() - startedAt) * 100) / 100
+                });
+              }
+              return;
+            }
+
+            if (msg.type === 'run-test') {
+              const {
+                runId,
+                argsJson = '[]',
+                paramTypesJson = '[]',
+                returnType = '',
+                functionName = 'solve',
+                marker = ''
+              } = msg;
+              const startedAt = performance.now();
+              try {
+                if (!pyodide) {
+                  throw new Error('Python runtime is not initialized.');
+                }
+                stdoutLines = [];
+                stdoutChars = 0;
+                capturingStdout = true;
+                const runFn = pyodide.globals.get('_sg_run_test');
+                const resJson = runFn(
+                  String(argsJson),
+                  String(paramTypesJson),
+                  String(returnType),
+                  String(functionName),
+                  String(marker)
+                );
+                capturingStdout = false;
+                const parsed = JSON.parse(String(resJson));
+                self.postMessage({
+                  type: 'test-done',
+                  runId,
+                  ...parsed,
+                  runtimeMs: Math.round((performance.now() - startedAt) * 100) / 100
+                });
+              } catch (err) {
+                capturingStdout = false;
+                self.postMessage({
+                  type: 'test-done',
+                  runId,
+                  status: 'error',
+                  errorName: (err && err.name) || 'RuntimeError',
+                  error: (err && err.message) || String(err),
+                  logs: stdoutLines.slice(),
+                  runtimeMs: Math.round((performance.now() - startedAt) * 100) / 100
+                });
+              }
+            }
+          };
+        `;
+
+        function cloneBuffersMap(src) {
+          const out = {};
+          for (const key of Object.keys(src || {})) {
+            const b = src[key];
+            if (b instanceof ArrayBuffer) {
+              out[key] = b.slice(0);
+            }
+          }
+          return out;
+        }
+
+        function resetWorker() {
+          if (worker) {
+            try {
+              worker.terminate();
+            } catch (_) {}
+          }
+          worker = null;
+          workerReady = false;
+          workerBusy = false;
+        }
+
+        function bootWorkerFromCache() {
+          return new Promise((resolve, reject) => {
+            if (!cachedBuffers) {
+              reject(new Error('Python runtime buffers are not loaded.'));
+              return;
+            }
+            resetWorker();
+            const blob = new Blob([EXEC_WORKER_SOURCE], {
+              type: 'application/javascript',
+            });
+            const url = URL.createObjectURL(blob);
+            // Classic Blob Worker works reliably inside opaque null-origin sandbox="allow-scripts" iframes
+            worker = new Worker(url);
+            URL.revokeObjectURL(url);
+
+            let settled = false;
+            const initTimer = setTimeout(() => {
+              if (settled) return;
+              settled = true;
+              resetWorker();
+              reject(new Error('Python runtime initialization timed out.'));
+            }, 30000);
+
+            worker.onmessage = (ev) => {
+              const d = ev.data || {};
+              if (d.type === 'inited') {
+                clearTimeout(initTimer);
+                if (!settled) {
+                  settled = true;
+                  if (d.ok) {
+                    workerReady = true;
+                    resolve();
+                  } else {
+                    resetWorker();
+                    reject(new Error(d.error || 'Failed to initialize Python runtime.'));
+                  }
+                }
+                return;
+              }
+              if (
+                (d.type === 'prepared' || d.type === 'test-done') &&
+                currentPending &&
+                d.runId === currentPending.runId
+              ) {
+                const p = currentPending;
+                currentPending = null;
+                workerBusy = false;
+                clearTimeout(p.timer);
+                window.parent.postMessage(
+                  { type: p.replyType, runId: d.runId, result: d },
+                  '*'
+                );
+              }
+            };
+
+            worker.onerror = (ev) => {
+              clearTimeout(initTimer);
+              const errMsg = ev.message || 'Python worker crashed.';
+              if (!settled) {
+                settled = true;
+                resetWorker();
+                reject(new Error(errMsg));
+                return;
+              }
+              if (currentPending) {
+                const p = currentPending;
+                currentPending = null;
+                clearTimeout(p.timer);
+                window.parent.postMessage(
+                  {
+                    type: p.replyType,
+                    runId: p.runId,
+                    result: {
+                      ok: false,
+                      status: 'error',
+                      errorName: 'WorkerError',
+                      error: errMsg,
+                      logs: [],
+                      runtimeMs: 0,
+                    },
+                  },
+                  '*'
+                );
+              }
+              resetWorker();
+            };
+
+            const cloned = cloneBuffersMap(cachedBuffers);
+            const transfer = Object.values(cloned);
+            worker.postMessage({ type: 'init', buffers: cloned }, transfer);
+          });
+        }
+
+        window.addEventListener('message', async (event) => {
+          if (event.source !== window.parent) return;
+          const data = event.data || {};
+
+          if (data.type === 'python-exec:init') {
+            if (worker && workerReady) {
+              window.parent.postMessage({ type: 'python-exec:inited', ok: true }, '*');
+              return;
+            }
+            if (data.buffers && Object.keys(data.buffers).length > 0) {
+              cachedBuffers = data.buffers;
+            }
+            try {
+              await bootWorkerFromCache();
+              window.parent.postMessage({ type: 'python-exec:inited', ok: true }, '*');
+            } catch (err) {
+              window.parent.postMessage(
+                {
+                  type: 'python-exec:inited',
+                  ok: false,
+                  error: (err && err.message) || String(err),
+                },
+                '*'
+              );
+            }
+            return;
+          }
+
+          if (data.type === 'python-exec:prepare') {
+            lastPreparedCode = String(data.code || '');
+            lastPreparedFn = String(data.functionName || '');
+            if (!worker || !workerReady) {
+              if (!cachedBuffers) {
+                window.parent.postMessage(
+                  {
+                    type: 'python-exec:prepared',
+                    runId: data.runId,
+                    result: { ok: false, needsInit: true, error: 'Python runtime needs initialization.' },
+                  },
+                  '*'
+                );
+                return;
+              }
+              try {
+                await bootWorkerFromCache();
+              } catch (err) {
+                window.parent.postMessage(
+                  {
+                    type: 'python-exec:prepared',
+                    runId: data.runId,
+                    result: { ok: false, error: (err && err.message) || String(err) },
+                  },
+                  '*'
+                );
+                return;
+              }
+            }
+            if (workerBusy) {
+              window.parent.postMessage(
+                {
+                  type: 'python-exec:prepared',
+                  runId: data.runId,
+                  result: { ok: false, error: 'Python runtime is busy.' },
+                },
+                '*'
+              );
+              return;
+            }
+            workerBusy = true;
+            const timer = setTimeout(() => {
+              if (!currentPending || currentPending.runId !== data.runId) return;
+              currentPending = null;
+              resetWorker();
+              window.parent.postMessage(
+                {
+                  type: 'python-exec:prepared',
+                  runId: data.runId,
+                  result: { ok: false, timedOut: true, error: 'Python syntax compilation timed out.' },
+                },
+                '*'
+              );
+            }, 10000);
+            currentPending = { runId: data.runId, timer, replyType: 'python-exec:prepared' };
+            worker.postMessage({ type: 'prepare', runId: data.runId, code: lastPreparedCode });
+            return;
+          }
+
+          if (data.type === 'python-exec:run-test') {
+            // If a prior test timed out and terminated the worker, respawn + re-prepare transparently!
+            if (!worker || !workerReady) {
+              if (!cachedBuffers) {
+                window.parent.postMessage(
+                  {
+                    type: 'python-exec:result',
+                    runId: data.runId,
+                    result: {
+                      status: 'error',
+                      errorName: 'RuntimeError',
+                      error: 'Python runtime needs re-initialization.',
+                      logs: [],
+                      runtimeMs: 0,
+                    },
+                  },
+                  '*'
+                );
+                return;
+              }
+              try {
+                await bootWorkerFromCache();
+                await new Promise((resPrep, rejPrep) => {
+                  const prepId = 'reprep-' + Date.now();
+                  const prepTimer = setTimeout(() => {
+                    if (currentPending && currentPending.runId === prepId) {
+                      currentPending = null;
+                      resetWorker();
+                      rejPrep(new Error('Re-prepare timed out.'));
+                    }
+                  }, 10000);
+                  const origOnMsg = worker.onmessage;
+                  worker.onmessage = (ev2) => {
+                    const d2 = ev2.data || {};
+                    if (d2.type === 'prepared' && d2.runId === prepId) {
+                      clearTimeout(prepTimer);
+                      worker.onmessage = origOnMsg;
+                      workerBusy = false;
+                      if (d2.ok) resPrep();
+                      else rejPrep(new Error(d2.error || 'Re-prepare failed.'));
+                      return;
+                    }
+                    origOnMsg(ev2);
+                  };
+                  workerBusy = true;
+                  worker.postMessage({ type: 'prepare', runId: prepId, code: lastPreparedCode });
+                });
+              } catch (err) {
+                window.parent.postMessage(
+                  {
+                    type: 'python-exec:result',
+                    runId: data.runId,
+                    result: {
+                      status: 'error',
+                      errorName: 'RuntimeError',
+                      error: (err && err.message) || String(err),
+                      logs: [],
+                      runtimeMs: 0,
+                    },
+                  },
+                  '*'
+                );
+                return;
+              }
+            }
+
+            if (workerBusy) {
+              window.parent.postMessage(
+                {
+                  type: 'python-exec:result',
+                  runId: data.runId,
+                  result: {
+                    status: 'error',
+                    errorName: 'BusyError',
+                    error: 'Python runtime is busy.',
+                    logs: [],
+                    runtimeMs: 0,
+                  },
+                },
+                '*'
+              );
+              return;
+            }
+
+            workerBusy = true;
+            const timeoutMs = Number(data.timeoutMs || 3000);
+            const timer = setTimeout(() => {
+              if (!currentPending || currentPending.runId !== data.runId) return;
+              currentPending = null;
+              resetWorker();
+              window.parent.postMessage(
+                {
+                  type: 'python-exec:result',
+                  runId: data.runId,
+                  result: {
+                    status: 'timeout',
+                    errorName: 'TimeLimitExceeded',
+                    error:
+                      'Time Limit Exceeded (' +
+                      timeoutMs / 1000 +
+                      's) — your Python solution was too slow or entered an infinite loop.',
+                    logs: [],
+                    runtimeMs: timeoutMs,
+                  },
+                },
+                '*'
+              );
+            }, timeoutMs);
+
+            currentPending = { runId: data.runId, timer, replyType: 'python-exec:result' };
+            worker.postMessage({
+              type: 'run-test',
+              runId: data.runId,
+              argsJson: data.argsJson || '[]',
+              paramTypesJson: data.paramTypesJson || '[]',
+              returnType: data.returnType || '',
+              functionName: data.functionName || lastPreparedFn || 'solve',
+              marker: data.marker || '',
+            });
+          }
+        });
+
+        window.parent.postMessage({ type: 'python-exec:ready' }, '*');
+      })();
+    </script>
+  </body>
+</html>

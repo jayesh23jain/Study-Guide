@@ -11,6 +11,7 @@ client/dist/
 client/.cache/
 client/public/clang-assets/
 client/public/teavm-assets/
+client/public/pyodide-assets/
 prototype/
 
 # Logs

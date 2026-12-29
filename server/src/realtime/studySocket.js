@@ -21,7 +21,7 @@ const AWARENESS_RATE_WINDOW_MS = 5000;
 const AWARENESS_RATE_MAX = 150;
 const CONTROL_RATE_WINDOW_MS = 10000;
 const CONTROL_RATE_MAX = 30;
-const ALLOWED_ROOM_LANGUAGES = new Set(['javascript', 'cpp', 'java']);
+const ALLOWED_ROOM_LANGUAGES = new Set(['javascript', 'cpp', 'java', 'python']);
 
 function createSocketRateLimiter() {
   const buckets = new Map();

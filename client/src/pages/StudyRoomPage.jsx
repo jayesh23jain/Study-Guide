@@ -39,6 +39,12 @@ import {
   runCompiledJavaTest,
 } from '../utils/javaRunner.js';
 import {
+  compilePythonSolution,
+  ensurePythonRuntimeReady,
+  isPythonRuntimeReady,
+  runCompiledPythonTest,
+} from '../utils/pythonRunner.js';
+import {
   SUPPORTED_LANGUAGES,
   getFileNameForLanguage,
   getLanguageMeta,
@@ -339,6 +345,10 @@ export default function StudyRoomPage() {
           ensureJavaCompilerReady({
             onProgress: (info) => setCompilerStatus(info),
           }).catch(() => {});
+        } else if (syncedLang === 'python' && !isPythonRuntimeReady()) {
+          ensurePythonRuntimeReady({
+            onProgress: (info) => setCompilerStatus(info),
+          }).catch(() => {});
         }
       }
       if (payload.notepadOpen) {
@@ -423,6 +433,10 @@ export default function StudyRoomPage() {
         }).catch(() => {});
       } else if (normalized === 'java' && !isJavaCompilerReady()) {
         ensureJavaCompilerReady({
+          onProgress: (info) => setCompilerStatus(info),
+        }).catch(() => {});
+      } else if (normalized === 'python' && !isPythonRuntimeReady()) {
+        ensurePythonRuntimeReady({
           onProgress: (info) => setCompilerStatus(info),
         }).catch(() => {});
       }
@@ -718,6 +732,16 @@ export default function StudyRoomPage() {
           message: err.message || 'Failed to load Java compiler.',
         });
       });
+    } else if (nextLang === 'python') {
+      ensurePythonRuntimeReady({
+        onProgress: (info) => setCompilerStatus(info),
+      }).catch((err) => {
+        setCompilerStatus({
+          phase: 'error',
+          percent: 0,
+          message: err.message || 'Failed to load Python 3 runtime.',
+        });
+      });
     } else {
       setCompilerStatus(null);
     }
@@ -763,12 +787,15 @@ export default function StudyRoomPage() {
       summary: `Running ${getLanguageMeta(language).shortLabel} custom input...`,
     });
 
-    if (language === 'cpp' || language === 'java') {
+    if (language === 'cpp' || language === 'java' || language === 'python') {
       const isJava = language === 'java';
-      const langShort = isJava ? 'Java' : 'C++';
-      const compileLabel = isJava
-        ? 'Compiling Java (TeaVM)...'
-        : 'Compiling C++ (gnu++23)...';
+      const isPython = language === 'python';
+      const langShort = isPython ? 'Python' : isJava ? 'Java' : 'C++';
+      const compileLabel = isPython
+        ? 'Checking Python 3 syntax...'
+        : isJava
+          ? 'Compiling Java (TeaVM)...'
+          : 'Compiling C++ (gnu++23)...';
 
       let hasExpected = false;
       let expectedVal = undefined;
@@ -795,29 +822,38 @@ export default function StudyRoomPage() {
         }
       }
 
-      const compiled = isJava
-        ? await compileJavaSolution({
+      const compiled = isPython
+        ? await compilePythonSolution({
             code,
             problem,
-            extraCases: inputObj
-              ? [{ input: inputObj, ...(hasExpected ? { expected: expectedVal } : {}) }]
-              : [],
             onProgress: (info) => {
               setCompilerStatus(info);
               setRunningMessage(info.message || compileLabel);
             },
           })
-        : await compileCppSolution({
-            code,
-            problem,
-            extraCases: inputObj
-              ? [{ input: inputObj, ...(hasExpected ? { expected: expectedVal } : {}) }]
-              : [],
-            onProgress: (info) => {
-              setCompilerStatus(info);
-              setRunningMessage(info.message || compileLabel);
-            },
-          });
+        : isJava
+          ? await compileJavaSolution({
+              code,
+              problem,
+              extraCases: inputObj
+                ? [{ input: inputObj, ...(hasExpected ? { expected: expectedVal } : {}) }]
+                : [],
+              onProgress: (info) => {
+                setCompilerStatus(info);
+                setRunningMessage(info.message || compileLabel);
+              },
+            })
+          : await compileCppSolution({
+              code,
+              problem,
+              extraCases: inputObj
+                ? [{ input: inputObj, ...(hasExpected ? { expected: expectedVal } : {}) }]
+                : [],
+              onProgress: (info) => {
+                setCompilerStatus(info);
+                setRunningMessage(info.message || compileLabel);
+              },
+            });
       if (!compiled.ok) {
         setRunResult({
           status: 'error',
@@ -840,21 +876,27 @@ export default function StudyRoomPage() {
       }
 
       setRunningMessage(`Running ${langShort} in sandbox (3s timeout)...`);
-      const compiledExec = isJava
-        ? await runCompiledJavaTest({
-            wasmBytes: compiled.wasmBytes,
-            runtimeJsText: compiled.runtimeJsText,
-            params: problem.params || [],
+      const compiledExec = isPython
+        ? await runCompiledPythonTest({
+            problem,
             args,
-            expected: hasExpected ? expectedVal : undefined,
-            hasExpected,
+            userCode: code,
           })
-        : await runCompiledCppTest({
-            wasmBytes: compiled.wasmBytes,
-            params: problem.params || [],
-            args,
-            expected: hasExpected ? expectedVal : undefined,
-          });
+        : isJava
+          ? await runCompiledJavaTest({
+              wasmBytes: compiled.wasmBytes,
+              runtimeJsText: compiled.runtimeJsText,
+              params: problem.params || [],
+              args,
+              expected: hasExpected ? expectedVal : undefined,
+              hasExpected,
+            })
+          : await runCompiledCppTest({
+              wasmBytes: compiled.wasmBytes,
+              params: problem.params || [],
+              args,
+              expected: hasExpected ? expectedVal : undefined,
+            });
       setRunning(false);
       setRunningMessage('');
 
@@ -1022,12 +1064,15 @@ export default function StudyRoomPage() {
     const cases = [];
     let submitCompileMs = undefined;
 
-    if (language === 'cpp' || language === 'java') {
+    if (language === 'cpp' || language === 'java' || language === 'python') {
       const isJava = language === 'java';
-      const langShort = isJava ? 'Java' : 'C++';
-      const compileLabel = isJava
-        ? 'Compiling Java (TeaVM)...'
-        : 'Compiling C++ (gnu++23)...';
+      const isPython = language === 'python';
+      const langShort = isPython ? 'Python' : isJava ? 'Java' : 'C++';
+      const compileLabel = isPython
+        ? 'Checking Python 3 syntax...'
+        : isJava
+          ? 'Compiling Java (TeaVM)...'
+          : 'Compiling C++ (gnu++23)...';
 
       const preparedSeeds = [];
       const extraCases = [];
@@ -1054,25 +1099,34 @@ export default function StudyRoomPage() {
         }
       }
 
-      const compiled = isJava
-        ? await compileJavaSolution({
+      const compiled = isPython
+        ? await compilePythonSolution({
             code,
             problem,
-            extraCases,
             onProgress: (info) => {
               setCompilerStatus(info);
               setRunningMessage(info.message || compileLabel);
             },
           })
-        : await compileCppSolution({
-            code,
-            problem,
-            extraCases,
-            onProgress: (info) => {
-              setCompilerStatus(info);
-              setRunningMessage(info.message || compileLabel);
-            },
-          });
+        : isJava
+          ? await compileJavaSolution({
+              code,
+              problem,
+              extraCases,
+              onProgress: (info) => {
+                setCompilerStatus(info);
+                setRunningMessage(info.message || compileLabel);
+              },
+            })
+          : await compileCppSolution({
+              code,
+              problem,
+              extraCases,
+              onProgress: (info) => {
+                setCompilerStatus(info);
+                setRunningMessage(info.message || compileLabel);
+              },
+            });
       if (!compiled.ok) {
         setSubmitResult({
           noTests: false,
@@ -1103,21 +1157,27 @@ export default function StudyRoomPage() {
         const label =
           test.label || (test.isExample ? `Example ${i + 1}` : `Test ${i + 1}`);
         setRunningMessage(`Running ${langShort} test ${i + 1} / ${totalExpected}...`);
-        const exec = isJava
-          ? await runCompiledJavaTest({
-              wasmBytes: compiled.wasmBytes,
-              runtimeJsText: compiled.runtimeJsText,
-              params: problem.params || [],
+        const exec = isPython
+          ? await runCompiledPythonTest({
+              problem,
               args,
-              expected: test.expected,
-              hasExpected: true,
+              userCode: code,
             })
-          : await runCompiledCppTest({
-              wasmBytes: compiled.wasmBytes,
-              params: problem.params || [],
-              args,
-              expected: test.expected,
-            });
+          : isJava
+            ? await runCompiledJavaTest({
+                wasmBytes: compiled.wasmBytes,
+                runtimeJsText: compiled.runtimeJsText,
+                params: problem.params || [],
+                args,
+                expected: test.expected,
+                hasExpected: true,
+              })
+            : await runCompiledCppTest({
+                wasmBytes: compiled.wasmBytes,
+                params: problem.params || [],
+                args,
+                expected: test.expected,
+              });
         if (exec.status !== 'ok') {
           cases.push({
             label,
@@ -1164,21 +1224,27 @@ export default function StudyRoomPage() {
           });
           continue;
         }
-        const userExec = isJava
-          ? await runCompiledJavaTest({
-              wasmBytes: compiled.wasmBytes,
-              runtimeJsText: compiled.runtimeJsText,
-              params: problem.params || [],
+        const userExec = isPython
+          ? await runCompiledPythonTest({
+              problem,
               args: refExec.traceArgs,
-              expected: refExec.result,
-              hasExpected: true,
+              userCode: code,
             })
-          : await runCompiledCppTest({
-              wasmBytes: compiled.wasmBytes,
-              params: problem.params || [],
-              args: refExec.traceArgs,
-              expected: refExec.result,
-            });
+          : isJava
+            ? await runCompiledJavaTest({
+                wasmBytes: compiled.wasmBytes,
+                runtimeJsText: compiled.runtimeJsText,
+                params: problem.params || [],
+                args: refExec.traceArgs,
+                expected: refExec.result,
+                hasExpected: true,
+              })
+            : await runCompiledCppTest({
+                wasmBytes: compiled.wasmBytes,
+                params: problem.params || [],
+                args: refExec.traceArgs,
+                expected: refExec.result,
+              });
         const inputDisplay = refExec.inputDisplay || `Seed #${seedTest.seed}`;
         if (userExec.status !== 'ok') {
           cases.push({
@@ -1800,7 +1866,7 @@ export default function StudyRoomPage() {
             />
           )}
 
-          {(language === 'cpp' || language === 'java') &&
+          {(language === 'cpp' || language === 'java' || language === 'python') &&
             compilerStatus &&
             compilerStatus.phase !== 'ready' && (
               <div

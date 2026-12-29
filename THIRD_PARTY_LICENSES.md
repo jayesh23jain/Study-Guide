@@ -25,6 +25,12 @@ and run code locally in the browser without an external execution service.
 - **OpenJDK `javac` (bundled inside `teavm-javac` `compiler.wasm`)** — **GPL-2.0 WITH Classpath-exception-2.0**
   - Compiles Java source code to JVM bytecode locally inside the browser sandbox before TeaVM emits WebAssembly GC bytes.
 
+## Python Browser Runtime (Phase C)
+
+- **Pyodide (`pyodide` `^314.0.8`)** — **Mozilla Public License 2.0 (MPL-2.0)**
+  - Self-hosted WebAssembly build of CPython (`pyodide.mjs`, `pyodide.asm.mjs`, `pyodide.asm.wasm`, `python_stdlib.zip`, `pyodide-lock.json`) served from `/pyodide-assets/`.
+- **CPython 3.14 & Python Standard Library** — **Python Software Foundation License Version 2 (PSF-2.0)**
+
 ## Editor & Core Frontend Libraries
 
 - **Monaco Editor (`monaco-editor`)** — **MIT License** (self-hosted from `/monaco/vs`)
