@@ -201,4 +201,12 @@ test('5. Backend models, hints, explanations, gitignore, and licenses support Py
   assert.match(licenses, /Pyodide/);
   assert.match(licenses, /MPL-2\.0/);
   assert.match(licenses, /PSF-2\.0/);
+
+  // StudyRoomPage saves per-language code in shared Y.Doc map and swaps to boilerplate on switch
+  const studyRoomSrc = fs.readFileSync(
+    path.join(REPO_ROOT, 'client/src/pages/StudyRoomPage.jsx'),
+    'utf8'
+  );
+  assert.match(studyRoomSrc, /getMap\(['"]codeByLang['"]\)/);
+  assert.match(studyRoomSrc, /yCodeByLang\.set\(language,/);
 });

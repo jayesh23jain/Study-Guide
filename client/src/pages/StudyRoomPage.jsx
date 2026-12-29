@@ -687,20 +687,31 @@ export default function StudyRoomPage() {
     const nextLang = normalizeLanguage(nextLangRaw);
     if (nextLang === language || !problem) return;
 
-    const prevStarter = getStarterCodeForLanguage(problem, language).trim();
-    const nextStarter = getStarterCodeForLanguage(problem, nextLang);
-    const currentText = String(latestCodeRef.current || '').trim();
+    const nextStarter = getStarterCodeForLanguage(problem, nextLang).replace(
+      /\r\n|\r/g,
+      '\n'
+    );
 
-    // If editor is still empty or untouched starter code, swap cleanly to the new language's starter
-    if (
-      collabSession?.ydoc &&
-      (!currentText || currentText === prevStarter)
-    ) {
+    // Save the current language's code inside the shared Y.Doc (`codeByLang` map)
+    // and swap the editor to either previously saved code for `nextLang` or its boilerplate.
+    if (collabSession?.ydoc) {
       const yCode = collabSession.ydoc.getText('code');
+      const yCodeByLang = collabSession.ydoc.getMap('codeByLang');
+      const currentFull = yCode.toString().replace(/\r\n|\r/g, '\n');
+      const savedNext = yCodeByLang.get(nextLang);
+      const nextCode =
+        typeof savedNext === 'string' && savedNext.trim()
+          ? savedNext.replace(/\r\n|\r/g, '\n')
+          : nextStarter;
+
       collabSession.ydoc.transact(() => {
+        if (currentFull.trim()) {
+          yCodeByLang.set(language, currentFull);
+        }
         if (yCode.length > 0) yCode.delete(0, yCode.length);
-        yCode.insert(0, nextStarter.replace(/\r\n|\r/g, '\n'));
+        yCode.insert(0, nextCode);
       });
+      latestCodeRef.current = nextCode;
     }
 
     setLanguage(nextLang);
