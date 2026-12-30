@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Outlet } from 'react-router-dom';
+import { Outlet, useLocation } from 'react-router-dom';
 import Sidebar from '../components/Sidebar.jsx';
 import SessionExpiredModal from '../components/SessionExpiredModal.jsx';
+import { useAuth } from '../context/AuthContext.jsx';
 
 export default function AppLayout() {
+  const { user, loading: authLoading } = useAuth();
+  const location = useLocation();
   const [health, setHealth] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -31,16 +34,30 @@ export default function AppLayout() {
     checkHealth();
   }, [checkHealth]);
 
-  return (
-    <div className="app-shell">
-      <Sidebar
-        loading={loading}
-        health={health}
-        error={error}
-        onRecheckHealth={checkHealth}
-      />
+  // On `/`, `/login`, and `/signup` when logged out, hide the left Sidebar and render a full-bleed page.
+  const isFullBleedPath =
+    location.pathname === '/' ||
+    location.pathname === '/login' ||
+    location.pathname === '/signup';
+  const isLandingRoute = isFullBleedPath && !user && !authLoading;
+  const isAuthCheckingLanding = isFullBleedPath && authLoading;
 
-      <main className="main-content">
+  return (
+    <div
+      className={`app-shell${isLandingRoute || isAuthCheckingLanding ? ' app-shell-landing' : ''}`}
+    >
+      {!isLandingRoute && !isAuthCheckingLanding && (
+        <Sidebar
+          loading={loading}
+          health={health}
+          error={error}
+          onRecheckHealth={checkHealth}
+        />
+      )}
+
+      <main
+        className={`main-content${isLandingRoute || isAuthCheckingLanding ? ' main-content-landing' : ''}`}
+      >
         <Outlet context={{ health, loading, error, checkHealth }} />
       </main>
 

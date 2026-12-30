@@ -134,6 +134,7 @@ export default function StudyLobbyPage() {
     return (
       <section className="page-container">
         <div className="page-header">
+          <span className="eyebrow">Realtime · Yjs + Socket.IO</span>
           <h1 className="page-title">Study Together</h1>
           <p className="page-subtitle">
             Solve a problem together in real time with a shared editor, live cursors,
@@ -144,8 +145,8 @@ export default function StudyLobbyPage() {
           <p className="muted-text">
             Both participants must be logged in to create or join a study room.
           </p>
-          <div style={{ display: 'flex', gap: 10 }}>
-            <Link to="/login" state={{ from: '/study' }} className="btn">
+          <div className="badge-row">
+            <Link to="/login" state={{ from: '/study' }} className="btn btn-primary">
               Log in
             </Link>
             <Link to="/signup" className="btn-secondary">
@@ -160,6 +161,7 @@ export default function StudyLobbyPage() {
   return (
     <section className="page-container">
       <div className="page-header">
+        <span className="eyebrow">Realtime · Yjs + Socket.IO</span>
         <h1 className="page-title">Study Together</h1>
         <p className="page-subtitle">
           Create a private 2-person room link on any problem, share live code &amp;
@@ -181,9 +183,10 @@ export default function StudyLobbyPage() {
         </div>
       )}
 
-      <div className="form-grid-2" style={{ marginBottom: 20 }}>
-        <form className="panel" onSubmit={handleCreateRoom}>
-          <h2 className="detail-heading" style={{ marginTop: 0 }}>
+      <div className="form-grid-2 lobby-action-grid" style={{ marginBottom: 20 }}>
+        <form className="panel lobby-card" onSubmit={handleCreateRoom}>
+          <span className="eyebrow">Host a Session</span>
+          <h2 className="detail-heading" style={{ marginTop: 4 }}>
             Start a Study Room
           </h2>
           <p className="muted-text" style={{ marginBottom: 12 }}>
@@ -211,16 +214,17 @@ export default function StudyLobbyPage() {
           </div>
           <button
             type="submit"
-            className="btn"
+            className="btn btn-primary"
             disabled={creating || !selectedSlug}
-            style={{ marginTop: 12 }}
+            style={{ marginTop: 14 }}
           >
             {creating ? 'Creating room...' : 'Create Study Room'}
           </button>
         </form>
 
-        <form className="panel" onSubmit={handleJoinRoom}>
-          <h2 className="detail-heading" style={{ marginTop: 0 }}>
+        <form className="panel lobby-card" onSubmit={handleJoinRoom}>
+          <span className="eyebrow">Join Partner</span>
+          <h2 className="detail-heading" style={{ marginTop: 4 }}>
             Join with a Room Link
           </h2>
           <p className="muted-text" style={{ marginBottom: 12 }}>
@@ -242,7 +246,7 @@ export default function StudyLobbyPage() {
           <button
             type="submit"
             className="btn-secondary"
-            style={{ marginTop: 12 }}
+            style={{ marginTop: 14 }}
           >
             Join Room &rarr;
           </button>
