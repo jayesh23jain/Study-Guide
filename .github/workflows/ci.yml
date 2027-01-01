@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-build:
+    name: Test & Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js (pinned via .node-version)
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: '.node-version'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            server/package-lock.json
+            client/package-lock.json
+
+      - name: Install dependencies (root, server, client)
+        run: |
+          npm ci
+          npm ci --prefix server
+          npm ci --prefix client
+
+      - name: Run automated tests (fakes only, no real keys or database)
+        env:
+          NODE_ENV: test
+          JWT_SECRET: ci-test-jwt-secret-not-for-production
+          MONGO_URI: ''
+          GEMINI_API_KEY: ''
+          GROQ_API_KEY: ''
+        run: npm test
+
+      - name: Cache TeaVM browser compiler assets
+        uses: actions/cache@v6
+        with:
+          path: client/.cache/teavm-assets
+          key: teavm-assets-${{ hashFiles('client/scripts/ensure-teavm-assets.mjs') }}
+
+      - name: Build client production bundle
+        run: npm --prefix client run build
+
+      - name: Verify compiler, sandbox, and Monaco editor build assets
+        run: node scripts/verify-build-assets.mjs

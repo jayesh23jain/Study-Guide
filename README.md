@@ -1,5 +1,7 @@
 # Study Guide — Coding Practice Workspace
 
+[![CI](https://github.com/jayesh23jain/Study-Guide/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jayesh23jain/Study-Guide/actions/workflows/ci.yml)
+
 A dark, VS Code-style MERN coding practice app built for learning JavaScript algorithms without boilerplate input parsing, with isolated browser execution, a visual step-by-step Dry Run debugger, hint-only AI tutoring powered by **Groq**, AI question import & test verification powered by **Gemini**, and real-time 2-person **Study Together** rooms powered by **Yjs + Socket.IO**.
 
 ---
