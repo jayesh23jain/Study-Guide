@@ -64,6 +64,7 @@ export const MAIN_APP_CSP = [
   "style-src 'self' 'unsafe-inline'",
   "font-src 'self' data:",
   "img-src 'self' data: blob:",
+  "media-src 'self' blob:",
   "connect-src 'self' ws: wss:",
   "worker-src 'self' blob:",
   "frame-src 'self'",
@@ -72,13 +73,21 @@ export const MAIN_APP_CSP = [
   "frame-ancestors 'none'",
 ].join('; ');
 
+const RESTRICTED_PERMISSIONS_POLICY = 'camera=(), microphone=(), geolocation=()';
+const MAIN_APP_PERMISSIONS_POLICY = 'camera=(self), microphone=(self), geolocation=()';
+
+const SANDBOX_CSP_BY_PATH = {
+  '/sandbox.html': SANDBOX_CSP,
+  '/cpp-compile-sandbox.html': CPP_COMPILE_SANDBOX_CSP,
+  '/cpp-exec-sandbox.html': CPP_EXEC_SANDBOX_CSP,
+  '/java-compile-sandbox.html': JAVA_COMPILE_SANDBOX_CSP,
+  '/java-exec-sandbox.html': JAVA_EXEC_SANDBOX_CSP,
+  '/python-exec-sandbox.html': PYTHON_EXEC_SANDBOX_CSP,
+};
+
 export function securityHeaders(req, res, next) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader(
-    'Permissions-Policy',
-    'camera=(), microphone=(), geolocation=()'
-  );
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
 
   if (process.env.NODE_ENV === 'production') {
@@ -88,25 +97,19 @@ export function securityHeaders(req, res, next) {
     );
   }
 
-  if (req.path === '/sandbox.html') {
+  const sandboxCsp = SANDBOX_CSP_BY_PATH[req.path];
+  if (sandboxCsp) {
+    // Code-execution sandboxes NEVER get camera or microphone access.
+    res.setHeader('Permissions-Policy', RESTRICTED_PERMISSIONS_POLICY);
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-    res.setHeader('Content-Security-Policy', SANDBOX_CSP);
-  } else if (req.path === '/cpp-compile-sandbox.html') {
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-    res.setHeader('Content-Security-Policy', CPP_COMPILE_SANDBOX_CSP);
-  } else if (req.path === '/cpp-exec-sandbox.html') {
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-    res.setHeader('Content-Security-Policy', CPP_EXEC_SANDBOX_CSP);
-  } else if (req.path === '/java-compile-sandbox.html') {
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-    res.setHeader('Content-Security-Policy', JAVA_COMPILE_SANDBOX_CSP);
-  } else if (req.path === '/java-exec-sandbox.html') {
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-    res.setHeader('Content-Security-Policy', JAVA_EXEC_SANDBOX_CSP);
-  } else if (req.path === '/python-exec-sandbox.html') {
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-    res.setHeader('Content-Security-Policy', PYTHON_EXEC_SANDBOX_CSP);
+    res.setHeader('Content-Security-Policy', sandboxCsp);
+  } else if (req.path.startsWith('/api')) {
+    res.setHeader('Permissions-Policy', RESTRICTED_PERMISSIONS_POLICY);
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Content-Security-Policy', MAIN_APP_CSP);
   } else {
+    // Main SPA shell allows same-origin camera & microphone for Study Room WebRTC calls.
+    res.setHeader('Permissions-Policy', MAIN_APP_PERMISSIONS_POLICY);
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Content-Security-Policy', MAIN_APP_CSP);
   }

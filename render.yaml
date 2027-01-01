@@ -33,3 +33,10 @@ services:
         value: openai/gpt-oss-120b
       - key: AI_HELP_DAILY_LIMIT
         value: "10"
+      # Optional TURN relay settings for Study Together WebRTC calls (STUN works by default)
+      - key: TURN_URLS
+        sync: false
+      - key: TURN_USERNAME
+        sync: false
+      - key: TURN_CREDENTIAL
+        sync: false

@@ -7,6 +7,39 @@ import mongoose from 'mongoose';
  *   and `Y.Text('notepad')` so text survives refresh, reconnect, and server restarts.
  * - `revokedUsers` prevents a removed guest from rejoining on the same room link.
  */
+const chatMessageSchema = new mongoose.Schema(
+  {
+    id: {
+      type: String,
+      required: true,
+    },
+    senderId: {
+      type: String,
+      required: true,
+    },
+    senderName: {
+      type: String,
+      required: true,
+      maxlength: 80,
+    },
+    senderColor: {
+      type: String,
+      default: '#ff6b6b',
+      maxlength: 20,
+    },
+    text: {
+      type: String,
+      required: true,
+      maxlength: 500,
+    },
+    createdAt: {
+      type: Date,
+      default: Date.now,
+    },
+  },
+  { _id: false }
+);
+
 const studyRoomSchema = new mongoose.Schema(
   {
     roomCode: {
@@ -56,6 +89,17 @@ const studyRoomSchema = new mongoose.Schema(
     notepadText: {
       type: String,
       default: '',
+    },
+    // Plain-text room chat (kept across refreshes for the same pair;
+    // wiped whenever a guest is removed, link is rotated, or a new guest joins).
+    chatMessages: {
+      type: [chatMessageSchema],
+      default: [],
+    },
+    chatGuestId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
     },
     lastSyncedAt: {
       type: Date,

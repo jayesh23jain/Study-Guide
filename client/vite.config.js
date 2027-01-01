@@ -93,6 +93,7 @@ const DEV_MAIN_CSP = [
   "style-src 'self' 'unsafe-inline'",
   "font-src 'self' data:",
   "img-src 'self' data: blob:",
+  "media-src 'self' blob:",
   "connect-src 'self' ws: wss:",
   "worker-src 'self' blob:",
   "frame-src 'self'",
@@ -355,31 +356,34 @@ function securityHeadersDevPlugin() {
 
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-        res.setHeader(
-          'Permissions-Policy',
-          'camera=(), microphone=(), geolocation=()'
-        );
         res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
 
         if (pathname === '/sandbox.html') {
+          res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
           res.setHeader('X-Frame-Options', 'SAMEORIGIN');
           res.setHeader('Content-Security-Policy', DEV_SANDBOX_CSP);
         } else if (pathname === '/cpp-compile-sandbox.html') {
+          res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
           res.setHeader('X-Frame-Options', 'SAMEORIGIN');
           res.setHeader('Content-Security-Policy', DEV_CPP_COMPILE_SANDBOX_CSP);
         } else if (pathname === '/cpp-exec-sandbox.html') {
+          res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
           res.setHeader('X-Frame-Options', 'SAMEORIGIN');
           res.setHeader('Content-Security-Policy', DEV_CPP_EXEC_SANDBOX_CSP);
         } else if (pathname === '/java-compile-sandbox.html') {
+          res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
           res.setHeader('X-Frame-Options', 'SAMEORIGIN');
           res.setHeader('Content-Security-Policy', DEV_JAVA_COMPILE_SANDBOX_CSP);
         } else if (pathname === '/java-exec-sandbox.html') {
+          res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
           res.setHeader('X-Frame-Options', 'SAMEORIGIN');
           res.setHeader('Content-Security-Policy', DEV_JAVA_EXEC_SANDBOX_CSP);
         } else if (pathname === '/python-exec-sandbox.html') {
+          res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
           res.setHeader('X-Frame-Options', 'SAMEORIGIN');
           res.setHeader('Content-Security-Policy', DEV_PYTHON_EXEC_SANDBOX_CSP);
         } else {
+          res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=()');
           res.setHeader('X-Frame-Options', 'DENY');
           res.setHeader('Content-Security-Policy', DEV_MAIN_CSP);
         }

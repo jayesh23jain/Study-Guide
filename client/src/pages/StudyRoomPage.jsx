@@ -10,9 +10,28 @@ import {
 } from 'y-protocols/awareness';
 import CollaborativeEditor from '../components/CollaborativeEditor.jsx';
 import SharedNotepad from '../components/SharedNotepad.jsx';
+import StudyCallDock from '../components/StudyCallDock.jsx';
+import StudyChatPanel from '../components/StudyChatPanel.jsx';
+import {
+  ArrowLeftIcon,
+  CopyIcon,
+  FileTextIcon,
+  MessageSquareIcon,
+  MicIcon,
+  MicOffIcon,
+  MoreHorizontalIcon,
+  PhoneIcon,
+  PhoneOffIcon,
+  RefreshCwIcon,
+  Trash2Icon,
+  UserMinusIcon,
+  VideoIcon,
+  VideoOffIcon,
+} from '../components/StudyIcons.jsx';
 import TestInputPanel from '../components/TestInputPanel.jsx';
 import ResultPanel from '../components/ResultPanel.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
+import { useStudyCall } from '../hooks/useStudyCall.js';
 import { useWorkspaceLayout } from '../utils/useWorkspaceLayout.js';
 import { authFetch, getStoredToken } from '../utils/authFetch.js';
 import {
@@ -98,6 +117,7 @@ export default function StudyRoomPage() {
   const { user, loading: authLoading } = useAuth();
 
   const [room, setRoom] = useState(null);
+  const [rtcConfig, setRtcConfig] = useState(null);
   const [problem, setProblem] = useState(null);
   const [loading, setLoading] = useState(true);
   const [roomError, setRoomError] = useState(null);
@@ -116,6 +136,17 @@ export default function StudyRoomPage() {
   const [syncWarning, setSyncWarning] = useState('');
   const [partnerRunStatus, setPartnerRunStatus] = useState(null);
 
+  // Call & Chat state (camera & mic OFF by default; no auto-join)
+  const [liveSocket, setLiveSocket] = useState(null);
+  const [syncedCallPeers, setSyncedCallPeers] = useState([]);
+  const [joinPopoverOpen, setJoinPopoverOpen] = useState(false);
+  const [roomMenuOpen, setRoomMenuOpen] = useState(false);
+  const [videoAutoCollapsed, setVideoAutoCollapsed] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatMessages, setChatMessages] = useState([]);
+  const [unreadChatCount, setUnreadChatCount] = useState(0);
+  const [chatError, setChatError] = useState('');
+
   // Shared Yjs doc + Awareness (persists across disconnects/reconnects and React StrictMode!)
   const [collabSession, setCollabSession] = useState(null); // { ydoc, awareness }
   const socketRef = useRef(null);
@@ -123,6 +154,10 @@ export default function StudyRoomPage() {
   const activeRoomCodeRef = useRef(urlRoomCode);
   const latestCodeRef = useRef('');
   const flushLocalUpdatesRef = useRef(null);
+  const isChatVisibleRef = useRef(false);
+  const endCallLocalRef = useRef(null);
+  const roomMenuRef = useRef(null);
+  const prevVideoShowingRef = useRef(false);
 
   // Local Web Worker runner state (never modifies solo attempts!)
   const [language, setLanguage] = useState('javascript');
@@ -150,7 +185,81 @@ export default function StudyRoomPage() {
     resetLeftSplit,
     resetDrawerSplit,
   } = useWorkspaceLayout();
-  const [mobilePane, setMobilePane] = useState('code'); // 'question' | 'code' | 'results'
+  const [mobilePane, setMobilePane] = useState('code'); // 'question' | 'code' | 'results' | 'chat'
+
+  // WebRTC 1-on-1 call hook (never connects or plays audio until user clicks Join call)
+  const call = useStudyCall({
+    socket: liveSocket,
+    roomCode: room?.roomCode || urlRoomCode,
+    role: room?.role || 'guest',
+    userId: user?._id || '',
+    rtcConfig,
+    initialCallPeers: syncedCallPeers,
+  });
+
+  useEffect(() => {
+    endCallLocalRef.current = call.endCallLocal;
+  }, [call.endCallLocal]);
+
+  // Auto-collapse question pane while video is showing; restore exact pre-video layout when video stops.
+  const isVideoShowing =
+    call.inCall && (call.camOn || Boolean(call.partnerPeer?.camOn));
+  useEffect(() => {
+    const wasShowing = prevVideoShowingRef.current;
+    prevVideoShowingRef.current = isVideoShowing;
+    if (!wasShowing && isVideoShowing) {
+      if (!questionCollapsed) {
+        setVideoAutoCollapsed(true);
+      }
+    } else if (wasShowing && !isVideoShowing) {
+      setVideoAutoCollapsed(false);
+    }
+  }, [isVideoShowing, questionCollapsed]);
+
+  const effectiveQuestionCollapsed = questionCollapsed || videoAutoCollapsed;
+
+  function handleToggleOrRestoreQuestion() {
+    if (videoAutoCollapsed) {
+      setVideoAutoCollapsed(false);
+      return;
+    }
+    toggleQuestionCollapsed();
+  }
+
+  // Close "..." room options menu on outside click or Escape
+  useEffect(() => {
+    if (!roomMenuOpen) return undefined;
+    const onPointerDown = (e) => {
+      if (roomMenuRef.current && !roomMenuRef.current.contains(e.target)) {
+        setRoomMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setRoomMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [roomMenuOpen]);
+
+  // Close pre-join popover once user enters the call
+  useEffect(() => {
+    if (call.inCall) setJoinPopoverOpen(false);
+  }, [call.inCall]);
+
+  // Track whether Chat is currently visible on screen (desktop drawer OR mobile Chat tab)
+  useEffect(() => {
+    const isNarrow =
+      typeof window !== 'undefined' && window.innerWidth <= 860;
+    const visible = isNarrow ? mobilePane === 'chat' : chatOpen;
+    isChatVisibleRef.current = visible;
+    if (visible) {
+      setUnreadChatCount(0);
+    }
+  }, [chatOpen, mobilePane]);
 
   // Keep ref aligned when host rotates link cleanly without remounting
   useEffect(() => {
@@ -187,7 +296,12 @@ export default function StudyRoomPage() {
         if (cancelled) return;
 
         setRoom(data.room);
+        setRtcConfig(data.rtcConfig || null);
         setProblem(data.problem);
+        setChatMessages([]);
+        setUnreadChatCount(0);
+        setChatError('');
+        setSyncedCallPeers([]);
         const roomLang = normalizeLanguage(data.room?.language);
         setLanguage(roomLang);
         if (roomLang === 'cpp' && !isCppCompilerReady()) {
@@ -234,6 +348,7 @@ export default function StudyRoomPage() {
       reconnectionDelayMax: 5000,
     });
     socketRef.current = socket;
+    setLiveSocket(socket);
 
     const sendJoinWithStateVector = () => {
       roomSyncedRef.current = false;
@@ -357,6 +472,12 @@ export default function StudyRoomPage() {
       if (payload.lastRunStatus && payload.lastRunStatus.userId !== user._id) {
         setPartnerRunStatus(payload.lastRunStatus);
       }
+      if (Array.isArray(payload.callPeers)) {
+        setSyncedCallPeers(payload.callPeers);
+      }
+      if (Array.isArray(payload.chatMessages)) {
+        setChatMessages(payload.chatMessages);
+      }
     });
 
     // Never silently lose edits when the server rejects a Yjs update (rate limit or size cap):
@@ -450,14 +571,44 @@ export default function StudyRoomPage() {
       if (ts) setSavedAt(ts);
     });
 
+    socket.on('chat:message', ({ message } = {}) => {
+      if (!message || !message.id) return;
+      setChatMessages((prev) => {
+        if (prev.some((m) => m.id === message.id)) return prev;
+        return [...prev, message].slice(-200);
+      });
+      if (message.senderId !== user._id && !isChatVisibleRef.current) {
+        setUnreadChatCount((count) => count + 1);
+      }
+    });
+
+    socket.on('chat:cleared', () => {
+      setChatMessages([]);
+      setUnreadChatCount(0);
+      setChatError('');
+    });
+
+    socket.on('chat:error', ({ error } = {}) => {
+      if (error) setChatError(error);
+    });
+
     socket.on('room:link-rotated', ({ roomCode: nextCode }) => {
       if (!nextCode) return;
       activeRoomCodeRef.current = nextCode;
       setRoom((prev) => (prev ? { ...prev, roomCode: nextCode, guest: null } : prev));
+      setChatMessages([]);
+      setUnreadChatCount(0);
+      setSyncedCallPeers([]);
       navigate(`/study/${encodeURIComponent(nextCode)}`, { replace: true });
     });
 
     socket.on('room:kicked', ({ reason }) => {
+      endCallLocalRef.current?.(reason || 'Removed from study room.', {
+        emitLeave: false,
+        clearPeers: true,
+      });
+      setChatMessages([]);
+      setUnreadChatCount(0);
       setKickedMessage(
         reason || 'You were removed from this study room by the host.'
       );
@@ -465,6 +616,12 @@ export default function StudyRoomPage() {
     });
 
     socket.on('room:deleted', ({ reason }) => {
+      endCallLocalRef.current?.(reason || 'Study room deleted.', {
+        emitLeave: false,
+        clearPeers: true,
+      });
+      setChatMessages([]);
+      setUnreadChatCount(0);
       setKickedMessage(
         reason || 'This study room was deleted by the host.'
       );
@@ -516,6 +673,7 @@ export default function StudyRoomPage() {
       awareness.off('update', handleAwarenessUpdate);
       socket.disconnect();
       socketRef.current = null;
+      setLiveSocket(null);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [collabSession, user?._id]);
@@ -609,14 +767,66 @@ export default function StudyRoomPage() {
     try {
       await navigator.clipboard.writeText(link);
       setCopiedLink(true);
-      setTimeout(() => setCopiedLink(false), 2000);
+      setHostNotice('Room link copied to clipboard.');
+      setTimeout(() => {
+        setCopiedLink(false);
+        setHostNotice((prev) =>
+          prev === 'Room link copied to clipboard.' ? '' : prev
+        );
+      }, 2000);
     } catch {
       window.prompt('Copy this study room link:', link);
     }
   }
 
+  function handleToggleChat() {
+    const isNarrow =
+      typeof window !== 'undefined' && window.innerWidth <= 860;
+    if (isNarrow) {
+      setMobilePane((prev) => (prev === 'chat' ? 'code' : 'chat'));
+      setUnreadChatCount(0);
+      return;
+    }
+    setChatOpen((prev) => {
+      const next = !prev;
+      if (next) setUnreadChatCount(0);
+      return next;
+    });
+  }
+
+  function handleSendChatMessage(text) {
+    return new Promise((resolve) => {
+      if (!socketRef.current?.connected) {
+        setChatError('Not connected to study room yet.');
+        resolve(false);
+        return;
+      }
+      setChatError('');
+      socketRef.current.emit(
+        'chat:send',
+        { roomCode: activeRoomCodeRef.current, text },
+        (ack) => {
+          if (ack?.ok) {
+            resolve(true);
+          } else {
+            setChatError(ack?.error || 'Could not send message.');
+            resolve(false);
+          }
+        }
+      );
+    });
+  }
+
   async function handleRemoveGuest({ rotateLink = false } = {}) {
     if (!room || room.role !== 'host' || hostActionBusy) return;
+    const confirmText = rotateLink
+      ? room.guest
+        ? `Remove ${room.guest.name} and create a new link? The old link, active call, and room chat will end immediately.`
+        : 'Create a new room link? The old link will stop working and room chat will be cleared.'
+      : `Remove ${room.guest?.name || 'this guest'} from the room? Their access, active call, and room chat will end immediately.`;
+    if (!window.confirm(confirmText)) return;
+
+    setRoomMenuOpen(false);
     setHostActionBusy(true);
     setHostNotice('');
 
@@ -634,6 +844,19 @@ export default function StudyRoomPage() {
       if (!res.ok) {
         throw new Error(data.error || `Action failed (HTTP ${res.status})`);
       }
+
+      // Host's own browser closes the call and clears chat immediately —
+      // never relying on the guest's browser to disconnect or send call:leave.
+      call.endCallLocal(
+        rotateLink
+          ? 'Room link rotated — call ended.'
+          : 'Guest removed — call ended.',
+        { emitLeave: false, clearPeers: true }
+      );
+      setSyncedCallPeers([]);
+      setChatMessages([]);
+      setUnreadChatCount(0);
+      setChatError('');
 
       if (rotateLink && data.roomCode) {
         activeRoomCodeRef.current = data.roomCode;
@@ -665,9 +888,11 @@ export default function StudyRoomPage() {
     );
     if (!confirmed) return;
 
+    setRoomMenuOpen(false);
     setHostActionBusy(true);
     setHostNotice('');
     try {
+      call.endCallLocal('', { emitLeave: true, clearPeers: true });
       const res = await authFetch(
         `/api/rooms/${encodeURIComponent(activeRoomCodeRef.current)}`,
         { method: 'DELETE' }
@@ -1520,6 +1745,9 @@ export default function StudyRoomPage() {
 
   const signature = buildSignatureText(problem);
   const isHost = room.role === 'host';
+  const callPeerById = new Map(
+    (call.callPeers || []).map((peer) => [peer.userId, peer])
+  );
 
   return (
     <div
@@ -1527,112 +1755,272 @@ export default function StudyRoomPage() {
         draggingAxis ? `is-dragging-${draggingAxis}` : ''
       } mobile-pane-${mobilePane}`}
     >
-      {/* One compact Study Room header (never clips) */}
+      {/* Tidy single-row Study Room header */}
       <header className="study-room-topbar">
         <div className="study-topbar-left">
-          <Link to="/study" className="back-link study-back-link" title="Back to Study Lobby">
-            &larr;
+          <Link
+            to="/study"
+            className="icon-btn study-back-icon"
+            title="Back to Study Lobby"
+            aria-label="Back to Study Lobby"
+          >
+            <ArrowLeftIcon size={16} />
           </Link>
           <span className="study-room-title" title={problem.title}>
             {problem.title}
           </span>
-          <span
-            className="study-sync-pill"
-            title={
-              connectionState === 'connected'
-                ? 'Connected and syncing live via Yjs'
-                : 'Reconnecting — offline edits will merge automatically'
-            }
-          >
+          {connectionState === 'connected' ? (
             <span
-              className={`status-dot ${
-                connectionState === 'connected' ? 'ok' : 'warn pulse-dot'
-              }`}
-            />
-            <span>
-              {connectionState === 'connected' ? 'Synced' : 'Reconnecting'}
-            </span>
-          </span>
-        </div>
-
-        <div className="study-topbar-center">
-          {participants.map((p) => (
-            <span
-              key={p.userId}
-              className="participant-pill"
-              style={{ borderColor: p.color }}
-              title={`${p.name} (${p.role})`}
+              className="study-sync-dot-wrap"
+              title="Connected and syncing live"
+              aria-label="Synced"
             >
-              <span
-                className="participant-dot"
-                style={{ backgroundColor: p.color }}
-              />
-              <span>{p.name}</span>
+              <span className="status-dot ok" />
             </span>
-          ))}
-          {!room.guest && (
-            <span className="muted-inline study-waiting-text">
-              Waiting for partner
+          ) : (
+            <span
+              className="study-reconnecting-pill"
+              role="status"
+              title="Reconnecting — offline edits will merge automatically"
+            >
+              <span className="status-dot warn pulse-dot" />
+              <span>
+                {connectionState === 'connecting'
+                  ? 'Connecting...'
+                  : 'Reconnecting...'}
+              </span>
             </span>
           )}
         </div>
 
+        {/* Small participant avatars with live mic status badge during calls */}
+        <div className="study-topbar-center" aria-label="Room participants">
+          {participants.map((p) => {
+            const peer = callPeerById.get(p.userId);
+            const isSelf = p.userId === user._id;
+            const peerInCall = isSelf ? call.inCall : Boolean(peer);
+            const peerMicOn = isSelf ? call.micOn : Boolean(peer?.micOn);
+            const initial = (p.name || '?').trim().charAt(0).toUpperCase() || '?';
+            const statusSuffix = peerInCall
+              ? ` · In call (${peerMicOn ? 'Mic on' : 'Mic muted'})`
+              : '';
+            return (
+              <span
+                key={p.userId}
+                className={`study-avatar ${peerInCall ? 'in-call' : ''}`}
+                style={{ borderColor: p.color }}
+                title={`${p.name} (${p.role})${statusSuffix}`}
+                aria-label={`${p.name} (${p.role})${statusSuffix}`}
+              >
+                <span
+                  className="study-avatar-initial"
+                  style={{ color: p.color }}
+                >
+                  {initial}
+                </span>
+                {peerInCall && (
+                  <span
+                    className={`study-avatar-mic ${peerMicOn ? 'on' : 'off'}`}
+                    aria-hidden="true"
+                  >
+                    {peerMicOn ? (
+                      <MicIcon size={9} />
+                    ) : (
+                      <MicOffIcon size={9} />
+                    )}
+                  </span>
+                )}
+              </span>
+            );
+          })}
+          {!room.guest && (
+            <span
+              className="study-avatar study-avatar-empty"
+              title="Waiting for partner to join"
+              aria-label="Waiting for partner"
+            >
+              ?
+            </span>
+          )}
+        </div>
+
+        {/* Compact icon actions + "..." room options menu */}
         <div className="study-topbar-actions">
+          {!call.inCall ? (
+            <button
+              type="button"
+              className={`icon-btn ${
+                call.partnerPeer
+                  ? 'icon-btn-call-waiting'
+                  : joinPopoverOpen
+                    ? 'icon-btn-active'
+                    : ''
+              }`}
+              onClick={() => {
+                setRoomMenuOpen(false);
+                setJoinPopoverOpen((open) => !open);
+              }}
+              aria-label={
+                call.partnerPeer
+                  ? `${call.partnerPeer.name} is in the call — click to join`
+                  : 'Call (camera and mic start off)'
+              }
+              title={
+                call.partnerPeer
+                  ? `${call.partnerPeer.name} is in the call — click to join`
+                  : 'Join call (camera & mic start off)'
+              }
+            >
+              <PhoneIcon size={16} />
+              {call.partnerPeer && (
+                <span className="icon-btn-indicator pulse-dot" />
+              )}
+            </button>
+          ) : (
+            <div className="study-call-icon-group" role="group" aria-label="Call controls">
+              <button
+                type="button"
+                className={`icon-btn ${call.micOn ? 'icon-btn-live' : 'icon-btn-off'}`}
+                onClick={call.toggleMic}
+                aria-pressed={call.micOn}
+                aria-label={call.micOn ? 'Mute microphone' : 'Unmute microphone'}
+                title={call.micOn ? 'Mic on — click to mute' : 'Mic off — click to unmute'}
+              >
+                {call.micOn ? <MicIcon size={16} /> : <MicOffIcon size={16} />}
+              </button>
+              <button
+                type="button"
+                className={`icon-btn ${call.camOn ? 'icon-btn-live' : 'icon-btn-off'}`}
+                onClick={call.toggleCam}
+                aria-pressed={call.camOn}
+                aria-label={call.camOn ? 'Turn camera off' : 'Turn camera on'}
+                title={call.camOn ? 'Camera on — click to turn off' : 'Camera off — click to turn on'}
+              >
+                {call.camOn ? <VideoIcon size={16} /> : <VideoOffIcon size={16} />}
+              </button>
+              <button
+                type="button"
+                className="icon-btn icon-btn-leave-call"
+                onClick={call.leaveCall}
+                aria-label="Leave call"
+                title="Leave call"
+              >
+                <PhoneOffIcon size={16} />
+              </button>
+            </div>
+          )}
+
           <button
             type="button"
-            className="btn-secondary stage-retry-btn"
-            onClick={handleCopyLink}
+            className={`icon-btn study-chat-toggle-btn ${
+              chatOpen ? 'icon-btn-active' : ''
+            }`}
+            onClick={handleToggleChat}
+            aria-pressed={chatOpen}
+            aria-label={
+              unreadChatCount > 0
+                ? `Room chat (${unreadChatCount} unread)`
+                : 'Toggle room chat'
+            }
+            title={chatOpen ? 'Hide room chat' : 'Open room chat'}
           >
-            {copiedLink ? 'Copied!' : 'Copy link'}
+            <MessageSquareIcon size={16} />
+            {unreadChatCount > 0 && (
+              <span className="chat-unread-badge icon-unread-badge">
+                {unreadChatCount > 99 ? '99+' : unreadChatCount}
+              </span>
+            )}
           </button>
 
           <button
             type="button"
-            className={`stage-retry-btn ${notepadOpen ? 'btn' : 'btn-secondary'}`}
+            className={`icon-btn ${notepadOpen ? 'icon-btn-active' : ''}`}
             onClick={() => {
               handleToggleNotepad();
               if (!notepadOpen) setMobilePane('code');
             }}
-            title={notepadNotice || 'Toggle shared notepad'}
+            aria-pressed={notepadOpen}
+            aria-label={notepadOpen ? 'Hide shared notepad' : 'Open shared notepad'}
+            title={notepadNotice || (notepadOpen ? 'Hide shared notepad' : 'Shared notepad')}
           >
-            {notepadOpen ? 'Hide Notepad' : 'Shared Notepad'}
+            <FileTextIcon size={16} />
           </button>
 
-          {isHost && room.guest && (
+          <div className="study-menu-wrap" ref={roomMenuRef}>
             <button
               type="button"
-              className="btn-danger stage-retry-btn"
-              disabled={hostActionBusy}
-              onClick={() => handleRemoveGuest({ rotateLink: false })}
-              title="Immediately remove guest from this room"
+              className={`icon-btn ${roomMenuOpen ? 'icon-btn-active' : ''}`}
+              onClick={() => {
+                setJoinPopoverOpen(false);
+                setRoomMenuOpen((open) => !open);
+              }}
+              aria-haspopup="menu"
+              aria-expanded={roomMenuOpen}
+              aria-label="More room options"
+              title="Room options"
             >
-              Remove guest
+              <MoreHorizontalIcon size={16} />
             </button>
-          )}
 
-          {isHost && (
-            <button
-              type="button"
-              className="btn-secondary stage-retry-btn"
-              disabled={hostActionBusy}
-              onClick={() => handleRemoveGuest({ rotateLink: true })}
-              title="Invalidate old link and create a new link"
-            >
-              {room.guest ? 'Remove & new link' : 'New link'}
-            </button>
-          )}
+            {roomMenuOpen && (
+              <div className="study-overflow-menu" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="study-menu-item"
+                  onClick={() => {
+                    handleCopyLink();
+                    setRoomMenuOpen(false);
+                  }}
+                >
+                  <CopyIcon size={15} />
+                  <span>{copiedLink ? 'Link copied!' : 'Copy link'}</span>
+                </button>
 
-          {isHost && (
-            <button
-              type="button"
-              className="btn-danger stage-retry-btn"
-              disabled={hostActionBusy}
-              onClick={handleDeleteRoom}
-              title="Delete this study room permanently"
-            >
-              Delete
-            </button>
-          )}
+                {isHost && room.guest && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="study-menu-item danger"
+                    disabled={hostActionBusy}
+                    onClick={() => handleRemoveGuest({ rotateLink: false })}
+                  >
+                    <UserMinusIcon size={15} />
+                    <span>Remove guest</span>
+                  </button>
+                )}
+
+                {isHost && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="study-menu-item"
+                    disabled={hostActionBusy}
+                    onClick={() => handleRemoveGuest({ rotateLink: true })}
+                  >
+                    <RefreshCwIcon size={15} />
+                    <span>{room.guest ? 'Remove & new link' : 'New link'}</span>
+                  </button>
+                )}
+
+                {isHost && (
+                  <>
+                    <div className="study-menu-divider" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="study-menu-item danger"
+                      disabled={hostActionBusy}
+                      onClick={handleDeleteRoom}
+                    >
+                      <Trash2Icon size={15} />
+                      <span>Delete room</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
@@ -1690,19 +2078,62 @@ export default function StudyRoomPage() {
         >
           Results
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobilePane === 'chat'}
+          className={`mobile-pane-tab ${mobilePane === 'chat' ? 'active' : ''}`}
+          onClick={() => {
+            setMobilePane('chat');
+            setUnreadChatCount(0);
+          }}
+        >
+          <span>Chat</span>
+          {unreadChatCount > 0 && (
+            <span className="chat-unread-badge">
+              {unreadChatCount > 99 ? '99+' : unreadChatCount}
+            </span>
+          )}
+        </button>
       </div>
+
+      {/* Pre-join call popover, single remote audio sink, & floating video (only when camera is on) */}
+      <StudyCallDock
+        joinPopoverOpen={joinPopoverOpen}
+        inCall={call.inCall}
+        micOn={call.micOn}
+        camOn={call.camOn}
+        callStatus={call.callStatus}
+        callError={call.callError}
+        callNotice={call.callNotice}
+        localName={user.name}
+        localColor={room.role === 'host' ? '#ff6b6b' : '#4fc1ff'}
+        partnerPeer={call.partnerPeer}
+        partnerName={room.role === 'host' ? room.guest?.name : room.host?.name}
+        localVideoStream={call.localVideoStream}
+        remoteStream={call.remoteStream}
+        hasTurn={Boolean(rtcConfig?.hasTurn)}
+        layoutSignal={`${chatOpen}-${mobilePane}-${effectiveQuestionCollapsed}`}
+        onJoinCall={() => {
+          setJoinPopoverOpen(false);
+          call.joinCall();
+        }}
+        onCloseJoinPopover={() => setJoinPopoverOpen(false)}
+        onDismissError={call.clearCallError}
+        onDismissNotice={call.clearCallNotice}
+      />
 
       <div
         className={`resizable-workspace ${
-          questionCollapsed ? 'question-collapsed' : ''
-        }`}
+          effectiveQuestionCollapsed ? 'question-collapsed' : ''
+        } ${chatOpen ? 'has-chat-open' : ''}`}
         ref={workspaceRef}
       >
         {/* Left Pane: Scoped Read-Only Problem Statement */}
         <aside
           className="problem-pane"
           style={
-            questionCollapsed ? undefined : { flexBasis: `${leftPercent}%` }
+            effectiveQuestionCollapsed ? undefined : { flexBasis: `${leftPercent}%` }
           }
         >
           <div className="problem-pane-top">
@@ -1720,7 +2151,7 @@ export default function StudyRoomPage() {
             <button
               type="button"
               className="btn-ghost collapse-question-btn"
-              onClick={toggleQuestionCollapsed}
+              onClick={handleToggleOrRestoreQuestion}
               title="Collapse question panel"
               aria-label="Collapse question panel"
             >
@@ -1784,7 +2215,7 @@ export default function StudyRoomPage() {
         </aside>
 
         {/* Draggable vertical divider between Question and Editor (double-click resets) */}
-        {!questionCollapsed && (
+        {!effectiveQuestionCollapsed && (
           <div
             className="split-divider-v"
             role="separator"
@@ -1800,11 +2231,11 @@ export default function StudyRoomPage() {
         <section className="editor-pane" ref={editorColumnRef}>
           <div className="editor-toolbar">
             <div className="editor-tab">
-              {questionCollapsed && (
+              {effectiveQuestionCollapsed && (
                 <button
                   type="button"
                   className="btn-secondary show-question-btn"
-                  onClick={toggleQuestionCollapsed}
+                  onClick={handleToggleOrRestoreQuestion}
                   title="Show question panel"
                 >
                   &raquo; Question
@@ -1845,7 +2276,7 @@ export default function StudyRoomPage() {
               )}
             </div>
 
-            <div className="editor-toolbar-actions">
+            <div className="editor-toolbar-actions" data-floating-avoid="run-submit">
               <button
                 type="button"
                 className="btn-secondary"
@@ -1975,6 +2406,22 @@ export default function StudyRoomPage() {
             )}
           </div>
         </section>
+
+        {/* Right Chat Drawer (desktop when toggled; mobile when Chat tab is selected) */}
+        {(chatOpen || mobilePane === 'chat') && (
+          <StudyChatPanel
+            messages={chatMessages}
+            currentUserId={user._id}
+            connected={connectionState === 'connected'}
+            chatError={chatError}
+            onSendMessage={handleSendChatMessage}
+            onDismissError={() => setChatError('')}
+            onClose={() => {
+              setChatOpen(false);
+              if (mobilePane === 'chat') setMobilePane('code');
+            }}
+          />
+        )}
       </div>
     </div>
   );

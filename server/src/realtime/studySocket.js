@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Server } from 'socket.io';
 import jwt from 'jsonwebtoken';
 import * as Y from 'yjs';
@@ -21,6 +22,19 @@ const AWARENESS_RATE_WINDOW_MS = 5000;
 const AWARENESS_RATE_MAX = 150;
 const CONTROL_RATE_WINDOW_MS = 10000;
 const CONTROL_RATE_MAX = 30;
+
+// WebRTC call signaling limits (generous enough for normal bursts of ICE candidates)
+export const SIGNAL_RATE_WINDOW_MS = 10000;
+export const SIGNAL_RATE_MAX = 150;
+const MAX_SIGNAL_PAYLOAD_BYTES = 32 * 1024; // 32 KB max single SDP / ICE payload
+const ALLOWED_SIGNAL_TYPES = new Set(['offer', 'answer', 'ice']);
+
+// Plain-text room chat limits
+export const MAX_CHAT_TEXT_LEN = 500;
+export const MAX_CHAT_HISTORY = 200;
+export const CHAT_RATE_WINDOW_MS = 10000;
+export const CHAT_RATE_MAX = 15;
+
 const ALLOWED_ROOM_LANGUAGES = new Set(['javascript', 'cpp', 'java', 'python']);
 
 function createSocketRateLimiter() {
@@ -235,6 +249,61 @@ function buildParticipantsList(entry) {
   return Array.from(seen.values());
 }
 
+function buildCallPeersList(entry) {
+  const list = [];
+  for (const peer of entry.callPeers.values()) {
+    list.push({
+      userId: peer.userId,
+      name: peer.name,
+      role: peer.role,
+      color: peer.color,
+      micOn: Boolean(peer.micOn),
+      camOn: Boolean(peer.camOn),
+    });
+  }
+  return list;
+}
+
+function normalizeChatMessageRecord(msg) {
+  return {
+    id: String(msg.id || crypto.randomUUID()),
+    senderId: String(msg.senderId || ''),
+    senderName: String(msg.senderName || 'User').slice(0, 80),
+    senderColor: String(msg.senderColor || HOST_COLOR).slice(0, 20),
+    text: String(msg.text || '').slice(0, MAX_CHAT_TEXT_LEN),
+    createdAt: msg.createdAt
+      ? new Date(msg.createdAt).toISOString()
+      : new Date().toISOString(),
+  };
+}
+
+function sanitizePlainChatText(raw) {
+  if (typeof raw !== 'string') return '';
+  // Normalize CRLF/CR to LF and strip ASCII control characters (except \n)
+  const normalized = raw.replace(/\r\n|\r/g, '\n');
+  let cleaned = '';
+  for (let i = 0; i < normalized.length; i++) {
+    const code = normalized.charCodeAt(i);
+    if (code === 10 || (code >= 32 && code !== 127)) {
+      cleaned += normalized[i];
+    }
+  }
+  return cleaned.trim();
+}
+
+function getAuthorizedRoomClient(entry, socket) {
+  if (!entry || !socket) return null;
+  const client = entry.clients.get(socket.id);
+  if (!client) return null;
+  if (client.role === 'host' && client.userId === entry.hostId) {
+    return client;
+  }
+  if (client.role === 'guest' && entry.guestId && client.userId === entry.guestId) {
+    return client;
+  }
+  return null;
+}
+
 async function getOrLoadActiveRoom(roomDoc) {
   let entry = activeRooms.get(roomDoc.roomCode);
   if (entry) {
@@ -242,6 +311,9 @@ async function getOrLoadActiveRoom(roomDoc) {
     entry.guestId = roomDoc.guest ? String(roomDoc.guest._id || roomDoc.guest) : null;
     entry.hostName = roomDoc.host?.name || entry.hostName || 'Host';
     entry.guestName = roomDoc.guest?.name || entry.guestName || '';
+    if (roomDoc.chatGuestId !== undefined) {
+      entry.chatGuestId = roomDoc.chatGuestId ? String(roomDoc.chatGuestId) : null;
+    }
     return entry;
   }
 
@@ -264,6 +336,10 @@ async function getOrLoadActiveRoom(roomDoc) {
   // Fix already-saved rooms containing CRLF without losing any text
   const normalizedExisting = normalizeRoomDocToLF(ydoc);
 
+  const initialChat = Array.isArray(roomDoc.chatMessages)
+    ? roomDoc.chatMessages.slice(-MAX_CHAT_HISTORY).map(normalizeChatMessageRecord)
+    : [];
+
   entry = {
     roomId: roomDoc._id,
     problemId: roomDoc.problem?._id || roomDoc.problem,
@@ -275,6 +351,10 @@ async function getOrLoadActiveRoom(roomDoc) {
     language: roomDoc.language || 'javascript',
     approxDocBytes: Y.encodeStateAsUpdate(ydoc).byteLength,
     clients: new Map(),
+    // Active WebRTC call members (ephemeral, strictly <= 2 entries, never persisted)
+    callPeers: new Map(),
+    chatMessages: initialChat,
+    chatGuestId: roomDoc.chatGuestId ? String(roomDoc.chatGuestId) : null,
     notepadOpen: false,
     lastRunStatus: null,
     saveTimer: null,
@@ -292,7 +372,21 @@ async function getOrLoadActiveRoom(roomDoc) {
 }
 
 /**
- * Immediately revokes a removed guest's live socket access to the room.
+ * Clears in-memory chat messages and notifies any currently connected member.
+ */
+export function clearActiveRoomChat(roomCode, reason = 'Chat cleared.') {
+  const entry = activeRooms.get(roomCode);
+  if (!entry) return;
+  entry.chatMessages = [];
+  entry.chatGuestId = null;
+  if (ioInstance) {
+    ioInstance.to(roomCode).emit('chat:cleared', { roomCode, reason });
+  }
+}
+
+/**
+ * Immediately revokes a removed guest's live socket access to the room,
+ * ends any active call on both sides, and wipes the room chat.
  */
 export function kickGuestFromRoom(roomCode, guestUserId, reason = 'You were removed from this study room by the host.') {
   const entry = activeRooms.get(roomCode);
@@ -301,6 +395,9 @@ export function kickGuestFromRoom(roomCode, guestUserId, reason = 'You were remo
   const targetId = String(guestUserId);
   entry.guestId = null;
   entry.guestName = '';
+  entry.chatMessages = [];
+  entry.chatGuestId = null;
+  entry.callPeers.clear();
 
   const removedAwarenessIds = [];
   for (const [socketId, client] of Array.from(entry.clients.entries())) {
@@ -308,6 +405,10 @@ export function kickGuestFromRoom(roomCode, guestUserId, reason = 'You were remo
       if (client.awarenessClientId != null) {
         removedAwarenessIds.push(client.awarenessClientId);
       }
+      client.socket.emit('call:ended', {
+        roomCode,
+        reason,
+      });
       client.socket.emit('room:kicked', { roomCode, reason });
       client.socket.leave(roomCode);
       client.socket.data.roomCode = null;
@@ -321,6 +422,17 @@ export function kickGuestFromRoom(roomCode, guestUserId, reason = 'You were remo
         clientIds: removedAwarenessIds,
       });
     }
+    ioInstance.to(roomCode).emit('call:ended', {
+      roomCode,
+      reason: 'Guest removed — call ended.',
+    });
+    ioInstance.to(roomCode).emit('call:state', {
+      peers: [],
+    });
+    ioInstance.to(roomCode).emit('chat:cleared', {
+      roomCode,
+      reason: 'Guest removed — chat cleared.',
+    });
     ioInstance.to(roomCode).emit('room:presence', {
       participants: buildParticipantsList(entry),
       guest: null,
@@ -338,6 +450,9 @@ export async function migrateActiveRoomCode(oldCode, newCode) {
 
   entry.guestId = null;
   entry.guestName = '';
+  entry.chatMessages = [];
+  entry.chatGuestId = null;
+  entry.callPeers.clear();
   activeRooms.delete(oldCode);
   activeRooms.set(newCode, entry);
 
@@ -345,6 +460,15 @@ export async function migrateActiveRoomCode(oldCode, newCode) {
     client.socket.leave(oldCode);
     client.socket.join(newCode);
     client.socket.data.roomCode = newCode;
+    client.socket.emit('call:ended', {
+      roomCode: newCode,
+      reason: 'Room link rotated — call ended.',
+    });
+    client.socket.emit('call:state', { peers: [] });
+    client.socket.emit('chat:cleared', {
+      roomCode: newCode,
+      reason: 'Room link rotated — chat cleared.',
+    });
     client.socket.emit('room:link-rotated', { roomCode: newCode });
   }
 }
@@ -352,7 +476,7 @@ export async function migrateActiveRoomCode(oldCode, newCode) {
 /**
  * Immediately closes an active room when deleted by the host:
  * cancels any pending debounced save, notifies connected participants,
- * removes them from the room, and destroys the in-memory Y.Doc.
+ * ends any active call, removes them from the room, and destroys the Y.Doc.
  */
 export function closeAndDeleteActiveRoom(
   roomCode,
@@ -366,7 +490,12 @@ export function closeAndDeleteActiveRoom(
     entry.saveTimer = null;
   }
 
+  entry.callPeers.clear();
+  entry.chatMessages = [];
+  entry.chatGuestId = null;
+
   for (const client of entry.clients.values()) {
+    client.socket.emit('call:ended', { roomCode, reason });
     if (client.role !== 'host') {
       client.socket.emit('room:deleted', { roomCode, reason });
     }
@@ -456,6 +585,22 @@ export function attachStudySocket(httpServer) {
         });
       }
 
+      // If this socket was in the active WebRTC call, clean up its call seat
+      // and notify the partner immediately so stale video tiles disappear.
+      if (existing) {
+        const activeCallPeer = entry.callPeers.get(existing.userId);
+        if (activeCallPeer && activeCallPeer.socketId === socket.id) {
+          entry.callPeers.delete(existing.userId);
+          socket.to(code).emit('call:peer-left', {
+            userId: existing.userId,
+            name: existing.name,
+          });
+          io.to(code).emit('call:state', {
+            peers: buildCallPeersList(entry),
+          });
+        }
+      }
+
       io.to(code).emit('room:presence', {
         participants: buildParticipantsList(entry),
       });
@@ -523,11 +668,30 @@ export function attachStudySocket(httpServer) {
         let guestId = roomDoc.guest ? String(roomDoc.guest._id) : null;
         let role = null;
 
+        let wipedOldChatForNewGuest = false;
         if (user._id === hostId) {
           role = 'host';
         } else if (guestId && user._id === guestId) {
           role = 'guest';
         } else if (!guestId) {
+          const isDifferentGuest =
+            Boolean(roomDoc.chatGuestId) &&
+            String(roomDoc.chatGuestId) !== user._id;
+          const claimUpdate = isDifferentGuest
+            ? {
+                $set: {
+                  guest: user._id,
+                  chatGuestId: user._id,
+                  chatMessages: [],
+                },
+              }
+            : {
+                $set: {
+                  guest: user._id,
+                  chatGuestId: user._id,
+                },
+              };
+
           // Atomically claim the 2nd seat so 2 people can't race for guest
           const claimed = await StudyRoom.findOneAndUpdate(
             {
@@ -536,7 +700,7 @@ export function attachStudySocket(httpServer) {
               host: { $ne: user._id },
               revokedUsers: { $ne: user._id },
             },
-            { $set: { guest: user._id } },
+            claimUpdate,
             { returnDocument: 'after' }
           )
             .populate('problem', 'starterCode')
@@ -555,6 +719,7 @@ export function attachStudySocket(httpServer) {
           roomDoc = claimed;
           guestId = String(roomDoc.guest._id);
           role = 'guest';
+          wipedOldChatForNewGuest = isDifferentGuest;
         } else {
           const err = {
             error: 'This study room is already full (maximum 2 people).',
@@ -566,6 +731,16 @@ export function attachStudySocket(httpServer) {
         }
 
         const entry = await getOrLoadActiveRoom(roomDoc);
+        if (wipedOldChatForNewGuest) {
+          entry.chatMessages = [];
+          entry.chatGuestId = guestId;
+          io.to(cleanCode).emit('chat:cleared', {
+            roomCode: cleanCode,
+            reason: 'New guest joined — chat cleared.',
+          });
+        } else if (role === 'guest' && !entry.chatGuestId) {
+          entry.chatGuestId = guestId;
+        }
         const color = role === 'host' ? HOST_COLOR : GUEST_COLOR;
 
         socket.join(cleanCode);
@@ -603,6 +778,8 @@ export function attachStudySocket(httpServer) {
           guest: guestInfo,
           notepadOpen: entry.notepadOpen,
           lastRunStatus: entry.lastRunStatus,
+          callPeers: buildCallPeersList(entry),
+          chatMessages: entry.chatMessages,
         });
 
         // Broadcast updated presence to both participants
@@ -832,6 +1009,356 @@ export function attachStudySocket(httpServer) {
       } catch (err) {
         ack?.({ ok: false, error: err.message });
       }
+    });
+
+    // =========================================================================
+    // WebRTC 1-on-1 Call Signaling (strictly between host and active guest)
+    // Nothing is recorded or persisted. Neither peer connects or receives offers
+    // until both have explicitly joined via `call:join`.
+    // =========================================================================
+    socket.on('call:join', ({ roomCode, micOn = false, camOn = false } = {}, ack) => {
+      const code = String(roomCode || '');
+      if (!code || socket.data.roomCode !== code) {
+        ack?.({ ok: false, error: 'Not authorized for this room.' });
+        return;
+      }
+      if (!checkSocketLimit('control', CONTROL_RATE_MAX, CONTROL_RATE_WINDOW_MS).allowed) {
+        ack?.({ ok: false, error: 'Too many call actions. Please wait a moment.' });
+        return;
+      }
+
+      const entry = activeRooms.get(code);
+      const client = getAuthorizedRoomClient(entry, socket);
+      if (!entry || !client) {
+        ack?.({ ok: false, error: 'Only the two room members can join the call.' });
+        return;
+      }
+
+      entry.callPeers.set(client.userId, {
+        socketId: socket.id,
+        userId: client.userId,
+        name: client.name,
+        role: client.role,
+        color: client.color,
+        micOn: Boolean(micOn),
+        camOn: Boolean(camOn),
+      });
+
+      const peers = buildCallPeersList(entry);
+      io.to(code).emit('call:state', { peers });
+      socket.to(code).emit('call:peer-joined', {
+        userId: client.userId,
+        name: client.name,
+        role: client.role,
+        color: client.color,
+        micOn: Boolean(micOn),
+        camOn: Boolean(camOn),
+      });
+
+      ack?.({ ok: true, peers });
+    });
+
+    socket.on('call:leave', ({ roomCode } = {}, ack) => {
+      const code = String(roomCode || '');
+      if (!code || socket.data.roomCode !== code) {
+        ack?.({ ok: false, error: 'Not in room.' });
+        return;
+      }
+      const entry = activeRooms.get(code);
+      const client = getAuthorizedRoomClient(entry, socket);
+      if (!entry || !client) {
+        ack?.({ ok: false, error: 'Not authorized for this room.' });
+        return;
+      }
+
+      const existingPeer = entry.callPeers.get(client.userId);
+      if (existingPeer && existingPeer.socketId === socket.id) {
+        entry.callPeers.delete(client.userId);
+      }
+
+      const peers = buildCallPeersList(entry);
+      socket.to(code).emit('call:peer-left', {
+        userId: client.userId,
+        name: client.name,
+      });
+      io.to(code).emit('call:state', { peers });
+      ack?.({ ok: true, peers });
+    });
+
+    socket.on('call:media-state', ({ roomCode, micOn = false, camOn = false } = {}) => {
+      const code = String(roomCode || '');
+      if (!code || socket.data.roomCode !== code) return;
+      if (!checkSocketLimit('control', CONTROL_RATE_MAX, CONTROL_RATE_WINDOW_MS).allowed) {
+        return;
+      }
+
+      const entry = activeRooms.get(code);
+      const client = getAuthorizedRoomClient(entry, socket);
+      if (!entry || !client) return;
+
+      const peer = entry.callPeers.get(client.userId);
+      if (!peer || peer.socketId !== socket.id) return;
+
+      peer.micOn = Boolean(micOn);
+      peer.camOn = Boolean(camOn);
+      io.to(code).emit('call:state', { peers: buildCallPeersList(entry) });
+    });
+
+    socket.on('webrtc:signal', ({ roomCode, type, sdp, candidate } = {}, ack) => {
+      const code = String(roomCode || '');
+      if (!code || socket.data.roomCode !== code) {
+        const err = {
+          ok: false,
+          code: 'UNAUTHORIZED',
+          message: 'Only room members can exchange call signals.',
+        };
+        socket.emit('webrtc:error', err);
+        ack?.(err);
+        return;
+      }
+
+      const entry = activeRooms.get(code);
+      const client = getAuthorizedRoomClient(entry, socket);
+      if (!entry || !client) {
+        const err = {
+          ok: false,
+          code: 'UNAUTHORIZED',
+          message: 'Only the two room members can connect.',
+        };
+        socket.emit('webrtc:error', err);
+        ack?.(err);
+        return;
+      }
+
+      const rl = checkSocketLimit(
+        'webrtc:signal',
+        SIGNAL_RATE_MAX,
+        SIGNAL_RATE_WINDOW_MS
+      );
+      if (!rl.allowed) {
+        // Never silently drop a signal (including ICE candidates): always notify
+        // the sender so the client can warn and recover cleanly via ICE restart.
+        const err = {
+          ok: false,
+          code: 'RATE_LIMITED',
+          signalType: String(type || ''),
+          retryAfterMs: rl.retryAfterMs,
+          message:
+            'Call signaling hit the burst limit — retrying connection automatically.',
+        };
+        socket.emit('webrtc:error', err);
+        ack?.(err);
+        return;
+      }
+
+      const senderPeer = entry.callPeers.get(client.userId);
+      if (!senderPeer || senderPeer.socketId !== socket.id) {
+        const err = {
+          ok: false,
+          code: 'NOT_IN_CALL',
+          message: 'Click Join call before sending call signals.',
+        };
+        socket.emit('webrtc:error', err);
+        ack?.(err);
+        return;
+      }
+
+      const cleanType = String(type || '').trim();
+      if (!ALLOWED_SIGNAL_TYPES.has(cleanType)) {
+        const err = {
+          ok: false,
+          code: 'INVALID_SIGNAL',
+          message: 'Unsupported WebRTC signal type.',
+        };
+        socket.emit('webrtc:error', err);
+        ack?.(err);
+        return;
+      }
+
+      let sanitizedPayload;
+      if (cleanType === 'offer' || cleanType === 'answer') {
+        if (
+          !sdp ||
+          typeof sdp !== 'object' ||
+          typeof sdp.sdp !== 'string' ||
+          (sdp.type !== 'offer' && sdp.type !== 'answer')
+        ) {
+          const err = {
+            ok: false,
+            code: 'INVALID_SIGNAL',
+            message: 'Invalid SDP payload.',
+          };
+          socket.emit('webrtc:error', err);
+          ack?.(err);
+          return;
+        }
+        sanitizedPayload = {
+          type: cleanType,
+          sdp: { type: sdp.type, sdp: sdp.sdp },
+        };
+      } else {
+        if (!candidate || typeof candidate !== 'object' || typeof candidate.candidate !== 'string') {
+          const err = {
+            ok: false,
+            code: 'INVALID_SIGNAL',
+            message: 'Invalid ICE candidate payload.',
+          };
+          socket.emit('webrtc:error', err);
+          ack?.(err);
+          return;
+        }
+        sanitizedPayload = {
+          type: 'ice',
+          candidate: {
+            candidate: candidate.candidate,
+            sdpMid: candidate.sdpMid ?? null,
+            sdpMLineIndex:
+              typeof candidate.sdpMLineIndex === 'number'
+                ? candidate.sdpMLineIndex
+                : null,
+            usernameFragment:
+              typeof candidate.usernameFragment === 'string'
+                ? candidate.usernameFragment
+                : undefined,
+          },
+        };
+      }
+
+      const byteSize = Buffer.byteLength(JSON.stringify(sanitizedPayload), 'utf8');
+      if (byteSize > MAX_SIGNAL_PAYLOAD_BYTES) {
+        const err = {
+          ok: false,
+          code: 'SIGNAL_TOO_LARGE',
+          message: 'WebRTC signal exceeded the 32 KB limit.',
+        };
+        socket.emit('webrtc:error', err);
+        ack?.(err);
+        return;
+      }
+
+      // Strictly relay ONLY to the other room member if they have ALSO clicked Join.
+      let targetPeer = null;
+      for (const peer of entry.callPeers.values()) {
+        if (peer.userId !== client.userId) {
+          targetPeer = peer;
+          break;
+        }
+      }
+
+      if (!targetPeer) {
+        ack?.({ ok: true, relayed: false });
+        return;
+      }
+
+      io.to(targetPeer.socketId).emit('webrtc:signal', {
+        roomCode: code,
+        fromUserId: client.userId,
+        fromRole: client.role,
+        ...sanitizedPayload,
+      });
+      ack?.({ ok: true, relayed: true });
+    });
+
+    // =========================================================================
+    // Plain-Text Room Chat (persisted for refreshes; wiped on guest change)
+    // =========================================================================
+    socket.on('chat:send', async ({ roomCode, text } = {}, ack) => {
+      const code = String(roomCode || '');
+      if (!code || socket.data.roomCode !== code) {
+        const err = { ok: false, code: 'UNAUTHORIZED', error: 'Not in room.' };
+        socket.emit('chat:error', err);
+        ack?.(err);
+        return;
+      }
+
+      const entry = activeRooms.get(code);
+      const client = getAuthorizedRoomClient(entry, socket);
+      if (!entry || !client) {
+        const err = {
+          ok: false,
+          code: 'UNAUTHORIZED',
+          error: 'Only the two room members can send messages.',
+        };
+        socket.emit('chat:error', err);
+        ack?.(err);
+        return;
+      }
+
+      const rl = checkSocketLimit('chat:send', CHAT_RATE_MAX, CHAT_RATE_WINDOW_MS);
+      if (!rl.allowed) {
+        const err = {
+          ok: false,
+          code: 'RATE_LIMITED',
+          retryAfterMs: rl.retryAfterMs,
+          error: 'Sending messages too fast. Please wait a few seconds.',
+        };
+        socket.emit('chat:error', err);
+        ack?.(err);
+        return;
+      }
+
+      const cleanText = sanitizePlainChatText(text);
+      if (!cleanText) {
+        const err = {
+          ok: false,
+          code: 'EMPTY_MESSAGE',
+          error: 'Message cannot be empty.',
+        };
+        socket.emit('chat:error', err);
+        ack?.(err);
+        return;
+      }
+      if (cleanText.length > MAX_CHAT_TEXT_LEN) {
+        const err = {
+          ok: false,
+          code: 'MESSAGE_TOO_LONG',
+          error: `Message must be ${MAX_CHAT_TEXT_LEN} characters or fewer.`,
+        };
+        socket.emit('chat:error', err);
+        ack?.(err);
+        return;
+      }
+
+      const message = {
+        id: crypto.randomUUID(),
+        senderId: client.userId,
+        senderName: client.name,
+        senderColor: client.color,
+        text: cleanText,
+        createdAt: new Date().toISOString(),
+      };
+
+      entry.chatMessages.push(message);
+      if (entry.chatMessages.length > MAX_CHAT_HISTORY) {
+        entry.chatMessages = entry.chatMessages.slice(-MAX_CHAT_HISTORY);
+      }
+
+      const dbUpdate = {
+        $push: {
+          chatMessages: {
+            $each: [
+              {
+                ...message,
+                createdAt: new Date(message.createdAt),
+              },
+            ],
+            $slice: -MAX_CHAT_HISTORY,
+          },
+        },
+      };
+      if (entry.guestId && !entry.chatGuestId) {
+        entry.chatGuestId = entry.guestId;
+        dbUpdate.$set = { chatGuestId: entry.guestId };
+      }
+
+      try {
+        await StudyRoom.updateOne({ _id: entry.roomId }, dbUpdate);
+      } catch (err) {
+        console.error(`[StudyRoom] Failed to save chat message in ${code}:`, err.message);
+      }
+
+      io.to(code).emit('chat:message', { roomCode: code, message });
+      ack?.({ ok: true, message });
     });
 
     socket.on('disconnect', () => {

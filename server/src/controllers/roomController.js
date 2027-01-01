@@ -3,7 +3,9 @@ import * as Y from 'yjs';
 import Problem from '../models/Problem.js';
 import StudyRoom from '../models/StudyRoom.js';
 import Attempt from '../models/Attempt.js';
+import { getRtcConfig } from '../utils/rtcConfig.js';
 import {
+  clearActiveRoomChat,
   closeAndDeleteActiveRoom,
   flushRoomToDb,
   kickGuestFromRoom,
@@ -199,6 +201,25 @@ export async function getRoomByCode(req, res, next) {
     } else if (guestId && userId === guestId) {
       role = 'guest';
     } else if (!guestId) {
+      // If a different guest is claiming the seat, wipe any leftover chat from
+      // a prior guest so a new guest can never see old messages.
+      const isDifferentGuest =
+        Boolean(room.chatGuestId) && String(room.chatGuestId) !== userId;
+      const claimUpdate = isDifferentGuest
+        ? {
+            $set: {
+              guest: req.user._id,
+              chatGuestId: req.user._id,
+              chatMessages: [],
+            },
+          }
+        : {
+            $set: {
+              guest: req.user._id,
+              chatGuestId: req.user._id,
+            },
+          };
+
       const claimed = await StudyRoom.findOneAndUpdate(
         {
           _id: room._id,
@@ -206,7 +227,7 @@ export async function getRoomByCode(req, res, next) {
           host: { $ne: req.user._id },
           revokedUsers: { $ne: req.user._id },
         },
-        { $set: { guest: req.user._id } },
+        claimUpdate,
         { returnDocument: 'after' }
       )
         .populate('problem')
@@ -218,6 +239,9 @@ export async function getRoomByCode(req, res, next) {
           error: 'This study room is already full (maximum 2 people).',
           code: 'ROOM_FULL',
         });
+      }
+      if (isDifferentGuest) {
+        clearActiveRoomChat(room.roomCode, 'New guest joined — chat cleared.');
       }
       room = claimed;
       role = 'guest';
@@ -239,6 +263,7 @@ export async function getRoomByCode(req, res, next) {
           : null,
         updatedAt: room.updatedAt,
       },
+      rtcConfig: getRtcConfig(),
       problem: buildSafeRoomProblemPayload(room.problem),
     });
   } catch (error) {
@@ -274,9 +299,8 @@ export async function removeGuest(req, res, next) {
     let nextRoomCode = room.roomCode;
 
     if (rotateLink) {
-      // Atomic update: invalidate old roomCode, vacate guest seat, and clear
-      // revokedUsers so anyone given the new link (including a previously
-      // removed person) can rejoin while still enforcing the 2-person limit.
+      // Atomic update: invalidate old roomCode, vacate guest seat, clear
+      // revokedUsers, and wipe old chat messages so any new guest starts fresh.
       nextRoomCode = await generateUniqueRoomCode();
       await StudyRoom.findOneAndUpdate(
         { _id: room._id },
@@ -285,16 +309,23 @@ export async function removeGuest(req, res, next) {
             roomCode: nextRoomCode,
             guest: null,
             revokedUsers: [],
+            chatMessages: [],
+            chatGuestId: null,
           },
         },
         { returnDocument: 'after' }
       );
     } else if (removedGuestId) {
-      // Removing a guest without changing the link blocks them from rejoining that same link
+      // Removing a guest without changing the link blocks them from rejoining
+      // that same link and clears the old chat immediately.
       await StudyRoom.findOneAndUpdate(
         { _id: room._id },
         {
-          $set: { guest: null },
+          $set: {
+            guest: null,
+            chatMessages: [],
+            chatGuestId: null,
+          },
           $addToSet: { revokedUsers: room.guest },
         },
         { returnDocument: 'after' }
@@ -303,6 +334,8 @@ export async function removeGuest(req, res, next) {
 
     if (removedGuestId) {
       kickGuestFromRoom(roomCode, removedGuestId);
+    } else if (rotateLink) {
+      clearActiveRoomChat(roomCode, 'Room link rotated — chat cleared.');
     }
 
     if (rotateLink && nextRoomCode !== roomCode) {
