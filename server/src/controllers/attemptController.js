@@ -475,7 +475,8 @@ export async function listAttempts(req, res, next) {
       if (
         hasNotesOnly &&
         !String(item.notes || '').trim() &&
-        !String(item.sharedNotepad || '').trim()
+        !String(item.sharedNotepad || '').trim() &&
+        !(item.sharedNotepadDrawing?.shapes?.length > 0)
       ) {
         return false;
       }

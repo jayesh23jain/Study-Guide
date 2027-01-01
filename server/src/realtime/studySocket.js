@@ -6,16 +6,25 @@ import User from '../models/User.js';
 import StudyRoom from '../models/StudyRoom.js';
 import Attempt from '../models/Attempt.js';
 import { createCorsOriginChecker } from '../utils/corsConfig.js';
+import {
+  extractDrawingSnapshot,
+  extractSearchableNotepadText,
+  migrateLegacyPlainNoteOnce,
+} from '../utils/notepadYjs.js';
 
 const HOST_COLOR = '#ff6b6b';
 const GUEST_COLOR = '#4fc1ff';
 const SAVE_DEBOUNCE_MS = 800;
 
 // Socket.IO payload and burst rate limits
-const MAX_HTTP_BUFFER_SIZE = 128 * 1024; // 128 KB max Socket.IO frame
-const MAX_YJS_UPDATE_BYTES = 64 * 1024; // 64 KB max single Yjs update
-const MAX_ROOM_DOC_BYTES = 256 * 1024; // 256 KB max total Y.Doc state
-const MAX_AWARENESS_UPDATE_BYTES = 8 * 1024; // 8 KB max awareness update
+const MAX_HTTP_BUFFER_SIZE = 256 * 1024; // 256 KB max Socket.IO frame
+const MAX_YJS_UPDATE_BYTES = 64 * 1024; // 64 KB max single Yjs update frame (larger edits use chunking)
+export const MAX_CHUNK_BYTES = 48 * 1024; // 48 KB per chunk for >64 KB pastes / offline diffs
+const MAX_CHUNKS_PER_TRANSFER = 16;
+export const MAX_ROOM_DOC_BYTES = 256 * 1024; // 256 KB max code Y.Doc state
+export const MAX_NOTEPAD_DOC_BYTES = 512 * 1024; // 512 KB max isolated notepad Y.Doc state
+export const NOTEPAD_WARN_RATIO = 0.8; // Warn users at >= 80% of notepad limit
+const MAX_AWARENESS_UPDATE_BYTES = 16 * 1024; // 16 KB max awareness update (cursors + live draw preview)
 const YJS_RATE_WINDOW_MS = 5000;
 const YJS_RATE_MAX = 350; // >= 300 per 5 seconds so fast typing never hits false limits
 const AWARENESS_RATE_WINDOW_MS = 5000;
@@ -116,12 +125,16 @@ export function normalizeRoomDocToLF(ydoc) {
  * Hard rule: NEVER modifies either user's solo active attempt or marks a solo
  * attempt as "passed" from the study room.
  */
-export async function syncRoomHistoryForParticipants(roomDoc, { codeText, notepadText }) {
+export async function syncRoomHistoryForParticipants(
+  roomDoc,
+  { codeText, notepadText, notepadDrawing = null }
+) {
   const cleanNotepad = String(notepadText || '');
   const cleanCode = String(codeText || '');
+  const hasDrawing = Boolean(notepadDrawing?.shapes?.length > 0);
 
-  // Avoid cluttering History until at least one person writes in the shared notepad
-  if (!cleanNotepad.trim()) return;
+  // Avoid cluttering History until at least one person writes or draws in the shared notepad
+  if (!cleanNotepad.trim() && !hasDrawing) return;
 
   const hostUser = roomDoc.host?.name
     ? roomDoc.host
@@ -159,6 +172,7 @@ export async function syncRoomHistoryForParticipants(roomDoc, { codeText, notepa
           language: roomDoc.language || 'javascript',
           code: cleanCode,
           sharedNotepad: cleanNotepad,
+          sharedNotepadDrawing: hasDrawing ? notepadDrawing : null,
           studyPartnerName: p.partnerName,
           date: now,
         },
@@ -176,6 +190,39 @@ export async function syncRoomHistoryForParticipants(roomDoc, { codeText, notepa
   }
 }
 
+function buildNotepadUsage(bytes) {
+  const safeBytes = Math.max(0, Number(bytes) || 0);
+  const ratio = Math.min(1, safeBytes / MAX_NOTEPAD_DOC_BYTES);
+  return {
+    bytes: safeBytes,
+    maxBytes: MAX_NOTEPAD_DOC_BYTES,
+    ratio: Math.round(ratio * 1000) / 1000,
+    percent: Math.min(100, Math.round(ratio * 100)),
+    nearLimit: ratio >= NOTEPAD_WARN_RATIO,
+    atLimit: safeBytes >= MAX_NOTEPAD_DOC_BYTES,
+  };
+}
+
+function emitPossiblyChunked(target, eventBase, roomCode, bytes) {
+  const buf = Buffer.from(bytes);
+  if (buf.byteLength <= MAX_CHUNK_BYTES) {
+    target.emit(`${eventBase}:update`, { roomCode, update: buf });
+    return;
+  }
+  const transferId = crypto.randomUUID();
+  const total = Math.ceil(buf.byteLength / MAX_CHUNK_BYTES);
+  for (let i = 0; i < total; i++) {
+    const slice = buf.subarray(i * MAX_CHUNK_BYTES, (i + 1) * MAX_CHUNK_BYTES);
+    target.emit(`${eventBase}:chunk`, {
+      roomCode,
+      transferId,
+      index: i,
+      total,
+      chunk: slice,
+    });
+  }
+}
+
 async function persistActiveRoom(roomCode) {
   const entry = activeRooms.get(roomCode);
   if (!entry) return;
@@ -187,8 +234,17 @@ async function persistActiveRoom(roomCode) {
 
   const stateBuffer = Buffer.from(Y.encodeStateAsUpdate(entry.ydoc));
   entry.approxDocBytes = stateBuffer.byteLength;
+  const notepadStateBuffer = Buffer.from(Y.encodeStateAsUpdate(entry.notepadYdoc));
+  entry.approxNotepadBytes = notepadStateBuffer.byteLength;
+
   const codeText = entry.ydoc.getText('code').toString();
-  const notepadText = entry.ydoc.getText('notepad').toString();
+  const legacyPlain = entry.ydoc.getText('notepad').toString();
+  const notepadText = extractSearchableNotepadText(entry.notepadYdoc, legacyPlain);
+  const notepadDrawing = extractDrawingSnapshot(entry.notepadYdoc);
+  const notepadPlainBackup =
+    entry.notepadPlainBackup ||
+    entry.notepadYdoc.getText('notepadPlainBackup').toString() ||
+    '';
 
   const updated = await StudyRoom.findOneAndUpdate(
     { _id: entry.roomId },
@@ -196,8 +252,11 @@ async function persistActiveRoom(roomCode) {
       $set: {
         language: entry.language || 'javascript',
         yjsState: stateBuffer,
+        notepadYjsState: notepadStateBuffer,
         codeText,
         notepadText,
+        notepadPlainBackup,
+        notepadDrawing,
         lastSyncedAt: new Date(),
       },
     },
@@ -208,11 +267,15 @@ async function persistActiveRoom(roomCode) {
     .lean();
 
   if (updated) {
-    await syncRoomHistoryForParticipants(updated, { codeText, notepadText });
+    await syncRoomHistoryForParticipants(updated, {
+      codeText,
+      notepadText,
+      notepadDrawing,
+    });
     if (ioInstance) {
       ioInstance.to(roomCode).emit('room:saved', {
         savedAt: new Date().toISOString(),
-        hasNotepad: Boolean(notepadText.trim()),
+        hasNotepad: Boolean(notepadText.trim() || notepadDrawing?.shapes?.length),
       });
     }
   }
@@ -336,6 +399,22 @@ async function getOrLoadActiveRoom(roomDoc) {
   // Fix already-saved rooms containing CRLF without losing any text
   const normalizedExisting = normalizeRoomDocToLF(ydoc);
 
+  // Separate Y.Doc for Shared Notepad (Write + Draw) so notepad growth NEVER blocks code sync
+  const notepadYdoc = new Y.Doc();
+  if (roomDoc.notepadYjsState && roomDoc.notepadYjsState.length > 0) {
+    Y.applyUpdate(notepadYdoc, new Uint8Array(roomDoc.notepadYjsState));
+  }
+
+  // One-time migration of legacy plain-text notes -> Tiptap paragraphs, preserving backup
+  const legacyPlainText =
+    ydoc.getText('notepad').toString() || String(roomDoc.notepadText || '');
+  const migration = migrateLegacyPlainNoteOnce(notepadYdoc, legacyPlainText);
+  const notepadPlainBackup =
+    String(roomDoc.notepadPlainBackup || '') ||
+    migration.backupText ||
+    notepadYdoc.getText('notepadPlainBackup').toString() ||
+    '';
+
   const initialChat = Array.isArray(roomDoc.chatMessages)
     ? roomDoc.chatMessages.slice(-MAX_CHAT_HISTORY).map(normalizeChatMessageRecord)
     : [];
@@ -348,8 +427,11 @@ async function getOrLoadActiveRoom(roomDoc) {
     hostName: roomDoc.host?.name || 'Host',
     guestName: roomDoc.guest?.name || '',
     ydoc,
+    notepadYdoc,
+    notepadPlainBackup,
     language: roomDoc.language || 'javascript',
     approxDocBytes: Y.encodeStateAsUpdate(ydoc).byteLength,
+    approxNotepadBytes: Y.encodeStateAsUpdate(notepadYdoc).byteLength,
     clients: new Map(),
     // Active WebRTC call members (ephemeral, strictly <= 2 entries, never persisted)
     callPeers: new Map(),
@@ -361,10 +443,10 @@ async function getOrLoadActiveRoom(roomDoc) {
   };
   activeRooms.set(roomDoc.roomCode, entry);
 
-  if (normalizedExisting) {
-    // Persist the cleaned LF yjsState immediately so MongoDB is healed
+  if (normalizedExisting || migration.migrated) {
+    // Persist the cleaned LF yjsState / migrated notepad immediately so MongoDB is healed
     persistActiveRoom(roomDoc.roomCode).catch((err) => {
-      console.error(`[StudyRoom] Failed to save LF-normalized room ${roomDoc.roomCode}:`, err.message);
+      console.error(`[StudyRoom] Failed to save migrated room ${roomDoc.roomCode}:`, err.message);
     });
   }
 
@@ -505,6 +587,7 @@ export function closeAndDeleteActiveRoom(
 
   entry.clients.clear();
   entry.ydoc.destroy();
+  entry.notepadYdoc?.destroy();
   activeRooms.delete(roomCode);
 }
 
@@ -512,6 +595,7 @@ export function clearActiveRoomsForTests() {
   for (const entry of activeRooms.values()) {
     if (entry.saveTimer) clearTimeout(entry.saveTimer);
     entry.ydoc.destroy();
+    entry.notepadYdoc?.destroy();
   }
   activeRooms.clear();
 }
@@ -566,8 +650,109 @@ export function attachStudySocket(httpServer) {
   io.on('connection', (socket) => {
     const user = socket.data.user;
     const checkSocketLimit = createSocketRateLimiter();
+    // Per-socket chunk reassembly buffer for >64 KB pastes / offline diffs
+    const pendingTransfers = new Map();
+
+    function cleanupExpiredTransfers() {
+      const now = Date.now();
+      for (const [id, tr] of pendingTransfers.entries()) {
+        if (now - tr.startedAt > 15000) {
+          pendingTransfers.delete(id);
+        }
+      }
+    }
+
+    function applyCodeYjsBytes(code, entry, bytes) {
+      const approxNext = (entry.approxDocBytes || 0) + bytes.byteLength;
+      if (approxNext > MAX_ROOM_DOC_BYTES) {
+        const exactCurrent = Y.encodeStateAsUpdate(entry.ydoc).byteLength;
+        entry.approxDocBytes = exactCurrent;
+        if (exactCurrent + bytes.byteLength > MAX_ROOM_DOC_BYTES) {
+          socket.emit('room:resync-needed', {
+            roomCode: code,
+            code: 'ROOM_DOC_TOO_LARGE',
+            reason:
+              'Study room code reached the 256 KB document limit — resyncing with the room.',
+            retryAfterMs: 0,
+          });
+          return false;
+        }
+      }
+
+      try {
+        Y.applyUpdate(entry.ydoc, bytes, socket.id);
+        entry.approxDocBytes = Y.encodeStateAsUpdate(entry.ydoc).byteLength;
+        emitPossiblyChunked(socket.to(code), 'yjs', code, bytes);
+
+        // If any client (e.g. an already-open tab) sent "\r", strip it via a Yjs
+        // transaction and broadcast the cleanup delta to ALL open windows so they resync.
+        const beforeCleanupSv = Y.encodeStateVector(entry.ydoc);
+        if (normalizeRoomDocToLF(entry.ydoc)) {
+          const cleanupDelta = Y.encodeStateAsUpdate(entry.ydoc, beforeCleanupSv);
+          if (cleanupDelta.byteLength > 2) {
+            io.to(code).emit('yjs:update', {
+              roomCode: code,
+              update: Buffer.from(cleanupDelta),
+            });
+          }
+        }
+
+        scheduleRoomPersist(code);
+        return true;
+      } catch (err) {
+        console.error(`[StudyRoom] Invalid Yjs update in ${code}:`, err.message);
+        socket.emit('room:resync-needed', {
+          roomCode: code,
+          code: 'YJS_INVALID_UPDATE',
+          reason: 'Sync hiccup detected — resyncing your editor with the room.',
+          retryAfterMs: 250,
+        });
+        return false;
+      }
+    }
+
+    function applyNotepadYjsBytes(code, entry, bytes) {
+      const approxNext = (entry.approxNotepadBytes || 0) + bytes.byteLength;
+      if (approxNext > MAX_NOTEPAD_DOC_BYTES) {
+        const exactCurrent = Y.encodeStateAsUpdate(entry.notepadYdoc).byteLength;
+        entry.approxNotepadBytes = exactCurrent;
+        if (exactCurrent + bytes.byteLength > MAX_NOTEPAD_DOC_BYTES) {
+          const usage = buildNotepadUsage(exactCurrent);
+          socket.emit('notepad:limit-error', {
+            roomCode: code,
+            code: 'NOTEPAD_DOC_TOO_LARGE',
+            reason:
+              'Shared Notepad reached its 512 KB limit — trim notes or remove old shapes to keep saving. Your code editor continues syncing normally.',
+            usage,
+          });
+          return false;
+        }
+      }
+
+      try {
+        Y.applyUpdate(entry.notepadYdoc, bytes, socket.id);
+        const exactNext = Y.encodeStateAsUpdate(entry.notepadYdoc).byteLength;
+        entry.approxNotepadBytes = exactNext;
+        const usage = buildNotepadUsage(exactNext);
+
+        emitPossiblyChunked(socket.to(code), 'notepad:yjs', code, bytes);
+        io.to(code).emit('notepad:usage', { roomCode: code, usage });
+        scheduleRoomPersist(code);
+        return true;
+      } catch (err) {
+        console.error(`[StudyRoom] Invalid notepad Yjs update in ${code}:`, err.message);
+        socket.emit('notepad:limit-error', {
+          roomCode: code,
+          code: 'NOTEPAD_INVALID_UPDATE',
+          reason: 'Notepad sync hiccup detected — resyncing your notepad.',
+          usage: buildNotepadUsage(entry.approxNotepadBytes),
+        });
+        return false;
+      }
+    }
 
     async function leaveCurrentRoom() {
+      pendingTransfers.clear();
       const code = socket.data.roomCode;
       if (!code) return;
       socket.leave(code);
@@ -614,6 +799,7 @@ export function attachStudySocket(httpServer) {
       if (entry.clients.size === 0) {
         if (entry.saveTimer) clearTimeout(entry.saveTimer);
         entry.ydoc.destroy();
+        entry.notepadYdoc?.destroy();
         activeRooms.delete(code);
       }
     }
@@ -777,6 +963,7 @@ export function attachStudySocket(httpServer) {
           participants,
           guest: guestInfo,
           notepadOpen: entry.notepadOpen,
+          notepadUsage: buildNotepadUsage(entry.approxNotepadBytes),
           lastRunStatus: entry.lastRunStatus,
           callPeers: buildCallPeersList(entry),
           chatMessages: entry.chatMessages,
@@ -788,8 +975,14 @@ export function attachStudySocket(httpServer) {
           guest: guestInfo,
         });
 
-        // If a guest just joined and notepad already has text, sync guest's History too
-        if (role === 'guest' && entry.ydoc.getText('notepad').toString().trim()) {
+        // If a guest just joined and notepad already has text or drawing, sync guest's History too
+        const hasNotepadContent = Boolean(
+          extractSearchableNotepadText(
+            entry.notepadYdoc,
+            entry.ydoc.getText('notepad').toString()
+          ).trim() || extractDrawingSnapshot(entry.notepadYdoc)
+        );
+        if (role === 'guest' && hasNotepadContent) {
           scheduleRoomPersist(cleanCode);
         }
 
@@ -802,7 +995,7 @@ export function attachStudySocket(httpServer) {
       }
     });
 
-    // Apply incremental Yjs CRDT update (for both code and shared notepad).
+    // Apply incremental Yjs CRDT update for the code editor.
     // Never silently drop a rejected update: notify the sender with
     // `room:resync-needed` so the client warns the user and runs two-way resync.
     socket.on('yjs:update', ({ roomCode, update } = {}) => {
@@ -810,7 +1003,7 @@ export function attachStudySocket(httpServer) {
       if (!code || socket.data.roomCode !== code) return;
 
       const entry = activeRooms.get(code);
-      if (!entry || !entry.clients.has(socket.id)) return;
+      if (!getAuthorizedRoomClient(entry, socket)) return;
 
       const rl = checkSocketLimit('yjs:update', YJS_RATE_MAX, YJS_RATE_WINDOW_MS);
       if (!rl.allowed) {
@@ -838,53 +1031,289 @@ export function attachStudySocket(httpServer) {
         return;
       }
 
-      const approxNext = (entry.approxDocBytes || 0) + bytes.byteLength;
-      if (approxNext > MAX_ROOM_DOC_BYTES) {
-        const exactCurrent = Y.encodeStateAsUpdate(entry.ydoc).byteLength;
-        entry.approxDocBytes = exactCurrent;
-        if (exactCurrent + bytes.byteLength > MAX_ROOM_DOC_BYTES) {
-          socket.emit('room:resync-needed', {
-            roomCode: code,
-            code: 'ROOM_DOC_TOO_LARGE',
-            reason:
-              'Study room reached the 256 KB document limit — resyncing with the room.',
-            retryAfterMs: 0,
-          });
-          return;
-        }
+      applyCodeYjsBytes(code, entry, bytes);
+    });
+
+    // Chunked Yjs transfer for >64 KB code pastes / offline diffs (never lost or silently dropped)
+    socket.on('yjs:chunk', ({ roomCode, transferId, index, total, chunk } = {}, ack) => {
+      const code = String(roomCode || '');
+      if (!code || socket.data.roomCode !== code) {
+        ack?.({ ok: false, error: 'Not in room.' });
+        return;
       }
 
-      try {
-        Y.applyUpdate(entry.ydoc, bytes, socket.id);
-        entry.approxDocBytes = (entry.approxDocBytes || 0) + bytes.byteLength;
-        socket.to(code).emit('yjs:update', {
-          roomCode: code,
-          update: Buffer.from(bytes),
-        });
+      const entry = activeRooms.get(code);
+      if (!getAuthorizedRoomClient(entry, socket)) {
+        ack?.({ ok: false, error: 'Not authorized for this room.' });
+        return;
+      }
 
-        // If any client (e.g. an already-open tab) sent "\r", strip it via a Yjs
-        // transaction and broadcast the cleanup delta to ALL open windows so they resync.
-        const beforeCleanupSv = Y.encodeStateVector(entry.ydoc);
-        if (normalizeRoomDocToLF(entry.ydoc)) {
-          const cleanupDelta = Y.encodeStateAsUpdate(entry.ydoc, beforeCleanupSv);
-          if (cleanupDelta.byteLength > 2) {
-            io.to(code).emit('yjs:update', {
-              roomCode: code,
-              update: Buffer.from(cleanupDelta),
-            });
-          }
-        }
-
-        scheduleRoomPersist(code);
-      } catch (err) {
-        console.error(`[StudyRoom] Invalid Yjs update in ${code}:`, err.message);
+      const rl = checkSocketLimit('yjs:update', YJS_RATE_MAX, YJS_RATE_WINDOW_MS);
+      if (!rl.allowed) {
+        const err = {
+          ok: false,
+          code: 'YJS_RATE_LIMITED',
+          retryAfterMs: rl.retryAfterMs,
+        };
         socket.emit('room:resync-needed', {
           roomCode: code,
-          code: 'YJS_INVALID_UPDATE',
-          reason: 'Sync hiccup detected — resyncing your editor with the room.',
-          retryAfterMs: 250,
+          code: 'YJS_RATE_LIMITED',
+          reason: 'Too many rapid edits — resyncing your editor with the study room.',
+          retryAfterMs: rl.retryAfterMs,
         });
+        ack?.(err);
+        return;
       }
+
+      cleanupExpiredTransfers();
+      const id = String(transferId || '').slice(0, 64);
+      const totalNum = Number(total);
+      const idxNum = Number(index);
+      const bytes = toUint8Array(chunk);
+      if (
+        !id ||
+        !Number.isInteger(totalNum) ||
+        totalNum < 1 ||
+        totalNum > MAX_CHUNKS_PER_TRANSFER ||
+        !Number.isInteger(idxNum) ||
+        idxNum < 0 ||
+        idxNum >= totalNum ||
+        !bytes ||
+        bytes.byteLength === 0 ||
+        bytes.byteLength > MAX_CHUNK_BYTES
+      ) {
+        ack?.({ ok: false, code: 'INVALID_CHUNK', error: 'Invalid sync chunk.' });
+        return;
+      }
+
+      const key = `code:${id}`;
+      let tr = pendingTransfers.get(key);
+      if (!tr) {
+        tr = {
+          total: totalNum,
+          parts: new Array(totalNum).fill(null),
+          received: 0,
+          totalBytes: 0,
+          startedAt: Date.now(),
+        };
+        pendingTransfers.set(key, tr);
+      }
+
+      if (!tr.parts[idxNum]) {
+        tr.parts[idxNum] = Buffer.from(bytes);
+        tr.received += 1;
+        tr.totalBytes += bytes.byteLength;
+      }
+
+      if (tr.totalBytes > MAX_ROOM_DOC_BYTES) {
+        pendingTransfers.delete(key);
+        socket.emit('room:resync-needed', {
+          roomCode: code,
+          code: 'ROOM_DOC_TOO_LARGE',
+          reason: 'Study room code reached the 256 KB document limit — resyncing with the room.',
+          retryAfterMs: 0,
+        });
+        ack?.({ ok: false, code: 'ROOM_DOC_TOO_LARGE' });
+        return;
+      }
+
+      if (tr.received < tr.total) {
+        ack?.({ ok: true, complete: false });
+        return;
+      }
+
+      pendingTransfers.delete(key);
+      const full = Buffer.concat(tr.parts);
+      const applied = applyCodeYjsBytes(code, entry, new Uint8Array(full));
+      ack?.({ ok: applied, complete: true });
+    });
+
+    // =========================================================================
+    // Isolated Shared Notepad Yjs Sync (Write + Draw)
+    // Runs on its own Y.Doc so notes/drawings NEVER stop Monaco code from syncing.
+    // =========================================================================
+    socket.on('notepad:sync', ({ roomCode, stateVector } = {}, ack) => {
+      const code = String(roomCode || '');
+      if (!code || socket.data.roomCode !== code) {
+        ack?.({ ok: false, error: 'Not in room.' });
+        return;
+      }
+
+      const entry = activeRooms.get(code);
+      if (!getAuthorizedRoomClient(entry, socket)) {
+        ack?.({ ok: false, error: 'Only the two room members can access the shared notepad.' });
+        return;
+      }
+
+      const clientSv = toUint8Array(stateVector);
+      const serverDiff =
+        clientSv && clientSv.length > 0
+          ? Y.encodeStateAsUpdate(entry.notepadYdoc, clientSv)
+          : Y.encodeStateAsUpdate(entry.notepadYdoc);
+      const serverStateVector = Y.encodeStateVector(entry.notepadYdoc);
+      const usage = buildNotepadUsage(entry.approxNotepadBytes);
+
+      if (serverDiff.byteLength <= MAX_CHUNK_BYTES) {
+        socket.emit('notepad:sync', {
+          roomCode: code,
+          update: Buffer.from(serverDiff),
+          serverStateVector: Buffer.from(serverStateVector),
+          usage,
+        });
+      } else {
+        // Send initial empty sync envelope + chunked state so even large drawings sync safely
+        socket.emit('notepad:sync', {
+          roomCode: code,
+          update: Buffer.alloc(0),
+          serverStateVector: Buffer.from(serverStateVector),
+          usage,
+        });
+        emitPossiblyChunked(socket, 'notepad:yjs', code, serverDiff);
+      }
+
+      ack?.({ ok: true, usage });
+    });
+
+    socket.on('notepad:yjs:update', ({ roomCode, update } = {}, ack) => {
+      const code = String(roomCode || '');
+      if (!code || socket.data.roomCode !== code) {
+        ack?.({ ok: false, error: 'Not in room.' });
+        return;
+      }
+
+      const entry = activeRooms.get(code);
+      if (!getAuthorizedRoomClient(entry, socket)) {
+        ack?.({ ok: false, error: 'Not authorized for this room.' });
+        return;
+      }
+
+      const rl = checkSocketLimit('notepad:yjs', YJS_RATE_MAX, YJS_RATE_WINDOW_MS);
+      if (!rl.allowed) {
+        socket.emit('notepad:limit-error', {
+          roomCode: code,
+          code: 'NOTEPAD_RATE_LIMITED',
+          reason: 'Too many rapid notepad edits — resyncing your notepad automatically.',
+          retryAfterMs: rl.retryAfterMs,
+          usage: buildNotepadUsage(entry.approxNotepadBytes),
+        });
+        ack?.({ ok: false, code: 'NOTEPAD_RATE_LIMITED', retryAfterMs: rl.retryAfterMs });
+        return;
+      }
+
+      const bytes = toUint8Array(update);
+      if (!bytes || bytes.length === 0) {
+        ack?.({ ok: true });
+        return;
+      }
+
+      if (bytes.byteLength > MAX_YJS_UPDATE_BYTES) {
+        socket.emit('notepad:limit-error', {
+          roomCode: code,
+          code: 'NOTEPAD_UPDATE_TOO_LARGE',
+          reason: 'Use chunked sync for notepad updates over 64 KB.',
+          usage: buildNotepadUsage(entry.approxNotepadBytes),
+        });
+        ack?.({ ok: false, code: 'NOTEPAD_UPDATE_TOO_LARGE' });
+        return;
+      }
+
+      const applied = applyNotepadYjsBytes(code, entry, bytes);
+      ack?.({ ok: applied, usage: buildNotepadUsage(entry.approxNotepadBytes) });
+    });
+
+    socket.on('notepad:yjs:chunk', ({ roomCode, transferId, index, total, chunk } = {}, ack) => {
+      const code = String(roomCode || '');
+      if (!code || socket.data.roomCode !== code) {
+        ack?.({ ok: false, error: 'Not in room.' });
+        return;
+      }
+
+      const entry = activeRooms.get(code);
+      if (!getAuthorizedRoomClient(entry, socket)) {
+        ack?.({ ok: false, error: 'Not authorized for this room.' });
+        return;
+      }
+
+      const rl = checkSocketLimit('notepad:yjs', YJS_RATE_MAX, YJS_RATE_WINDOW_MS);
+      if (!rl.allowed) {
+        socket.emit('notepad:limit-error', {
+          roomCode: code,
+          code: 'NOTEPAD_RATE_LIMITED',
+          reason: 'Too many rapid notepad edits — resyncing your notepad automatically.',
+          retryAfterMs: rl.retryAfterMs,
+          usage: buildNotepadUsage(entry.approxNotepadBytes),
+        });
+        ack?.({ ok: false, code: 'NOTEPAD_RATE_LIMITED', retryAfterMs: rl.retryAfterMs });
+        return;
+      }
+
+      cleanupExpiredTransfers();
+      const id = String(transferId || '').slice(0, 64);
+      const totalNum = Number(total);
+      const idxNum = Number(index);
+      const bytes = toUint8Array(chunk);
+      if (
+        !id ||
+        !Number.isInteger(totalNum) ||
+        totalNum < 1 ||
+        totalNum > MAX_CHUNKS_PER_TRANSFER ||
+        !Number.isInteger(idxNum) ||
+        idxNum < 0 ||
+        idxNum >= totalNum ||
+        !bytes ||
+        bytes.byteLength === 0 ||
+        bytes.byteLength > MAX_CHUNK_BYTES
+      ) {
+        ack?.({ ok: false, code: 'INVALID_CHUNK', error: 'Invalid notepad sync chunk.' });
+        return;
+      }
+
+      const key = `notepad:${id}`;
+      let tr = pendingTransfers.get(key);
+      if (!tr) {
+        tr = {
+          total: totalNum,
+          parts: new Array(totalNum).fill(null),
+          received: 0,
+          totalBytes: 0,
+          startedAt: Date.now(),
+        };
+        pendingTransfers.set(key, tr);
+      }
+
+      if (!tr.parts[idxNum]) {
+        tr.parts[idxNum] = Buffer.from(bytes);
+        tr.received += 1;
+        tr.totalBytes += bytes.byteLength;
+      }
+
+      if (tr.totalBytes > MAX_NOTEPAD_DOC_BYTES) {
+        pendingTransfers.delete(key);
+        const usage = buildNotepadUsage(entry.approxNotepadBytes);
+        socket.emit('notepad:limit-error', {
+          roomCode: code,
+          code: 'NOTEPAD_DOC_TOO_LARGE',
+          reason:
+            'Shared Notepad reached its 512 KB limit — trim notes or remove old shapes to keep saving. Your code editor continues syncing normally.',
+          usage,
+        });
+        ack?.({ ok: false, code: 'NOTEPAD_DOC_TOO_LARGE', usage });
+        return;
+      }
+
+      if (tr.received < tr.total) {
+        ack?.({ ok: true, complete: false });
+        return;
+      }
+
+      pendingTransfers.delete(key);
+      const full = Buffer.concat(tr.parts);
+      const applied = applyNotepadYjsBytes(code, entry, new Uint8Array(full));
+      ack?.({
+        ok: applied,
+        complete: true,
+        usage: buildNotepadUsage(entry.approxNotepadBytes),
+      });
     });
 
     // Relay y-monaco awareness updates (live colored cursors + selections)

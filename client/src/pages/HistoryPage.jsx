@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
 import { authFetch } from '../utils/authFetch.js';
+import DrawingSvgPreview from '../components/DrawingSvgPreview.jsx';
 
 const STATUS_OPTIONS = [
   { key: 'all', label: 'All Statuses' },
@@ -70,6 +71,7 @@ export default function HistoryPage() {
   const [error, setError] = useState(null);
   const [reloadTick, setReloadTick] = useState(0);
   const [deletingId, setDeletingId] = useState(null);
+  const [expandedDrawing, setExpandedDrawing] = useState(null);
 
   // Debounce search text so typing does not fire a request on every keystroke
   useEffect(() => {
@@ -398,7 +400,8 @@ export default function HistoryPage() {
                     </div>
                   )}
 
-                  {attempt.sharedNotepad && (
+                  {(attempt.sharedNotepad ||
+                    attempt.sharedNotepadDrawing?.shapes?.length > 0) && (
                     <div className="history-notes-box history-shared-notepad-box">
                       <span className="history-notes-label">
                         Shared Notepad
@@ -406,9 +409,32 @@ export default function HistoryPage() {
                           ? ` (with ${attempt.studyPartnerName})`
                           : ''}
                       </span>
-                      <div className="history-notes-preview">
-                        {renderHighlightedText(attempt.sharedNotepad, searchText)}
-                      </div>
+                      {attempt.sharedNotepad && (
+                        <div className="history-notes-preview">
+                          {renderHighlightedText(attempt.sharedNotepad, searchText)}
+                        </div>
+                      )}
+                      {attempt.sharedNotepadDrawing?.shapes?.length > 0 && (
+                        <div className="history-drawing-preview-wrap">
+                          <DrawingSvgPreview
+                            drawing={attempt.sharedNotepadDrawing}
+                            className="history-drawing-thumb"
+                          />
+                          <button
+                            type="button"
+                            className="btn-secondary stage-retry-btn history-drawing-expand-btn"
+                            onClick={() =>
+                              setExpandedDrawing({
+                                title: prob.title,
+                                partnerName: attempt.studyPartnerName || '',
+                                drawing: attempt.sharedNotepadDrawing,
+                              })
+                            }
+                          >
+                            View drawing ({attempt.sharedNotepadDrawing.shapes.length})
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -452,6 +478,42 @@ export default function HistoryPage() {
                 {loadingMore ? 'Loading more...' : 'Load more'}
               </button>
             )}
+          </div>
+        </div>
+      )}
+
+      {expandedDrawing && (
+        <div
+          className="drawing-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Read-only drawing for ${expandedDrawing.title}`}
+          onClick={() => setExpandedDrawing(null)}
+        >
+          <div
+            className="drawing-modal-card"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="drawing-modal-header">
+              <strong>
+                {expandedDrawing.title} · Shared Drawing
+                {expandedDrawing.partnerName
+                  ? ` (with ${expandedDrawing.partnerName})`
+                  : ''}
+              </strong>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setExpandedDrawing(null)}
+                aria-label="Close drawing preview"
+              >
+                &times;
+              </button>
+            </div>
+            <DrawingSvgPreview
+              drawing={expandedDrawing.drawing}
+              className="drawing-modal-svg"
+            />
           </div>
         </div>
       )}

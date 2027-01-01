@@ -77,8 +77,14 @@ const studyRoomSchema = new mongoose.Schema(
       enum: ['javascript', 'cpp', 'java', 'python'],
       default: 'javascript',
     },
-    // Persisted Y.encodeStateAsUpdate(ydoc) binary snapshot
+    // Persisted Y.encodeStateAsUpdate(codeYdoc) binary snapshot (code editor)
     yjsState: {
+      type: Buffer,
+      default: null,
+    },
+    // Separate persisted Y.encodeStateAsUpdate(notepadYdoc) binary snapshot
+    // (Tiptap rich text + Draw canvas) so notepad size never blocks code syncing.
+    notepadYjsState: {
       type: Buffer,
       default: null,
     },
@@ -89,6 +95,16 @@ const studyRoomSchema = new mongoose.Schema(
     notepadText: {
       type: String,
       default: '',
+    },
+    // Backup of the original plain-text note preserved after one-time rich conversion
+    notepadPlainBackup: {
+      type: String,
+      default: '',
+    },
+    // Validated read-only vector snapshot for History rendering (zero HTML)
+    notepadDrawing: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
     },
     // Plain-text room chat (kept across refreshes for the same pair;
     // wiped whenever a guest is removed, link is rotated, or a new guest joins).

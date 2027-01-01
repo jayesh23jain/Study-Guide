@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, Navigate, useNavigate, useParams } from 'react-router-dom';
 import { io } from 'socket.io-client';
 import * as Y from 'yjs';
@@ -9,9 +9,15 @@ import {
   removeAwarenessStates,
 } from 'y-protocols/awareness';
 import CollaborativeEditor from '../components/CollaborativeEditor.jsx';
-import SharedNotepad from '../components/SharedNotepad.jsx';
 import StudyCallDock from '../components/StudyCallDock.jsx';
 import StudyChatPanel from '../components/StudyChatPanel.jsx';
+import {
+  createChunkReceiver,
+  emitYjsChunked,
+} from '../utils/yjsChunkTransport.js';
+
+// Lazy-loaded ONLY when the user opens Shared Notepad (keeps initial Study Room load fast)
+const SharedNotepad = lazy(() => import('../components/SharedNotepad.jsx'));
 import {
   ArrowLeftIcon,
   CopyIcon,
@@ -128,6 +134,7 @@ export default function StudyRoomPage() {
   const [participants, setParticipants] = useState([]);
   const [notepadOpen, setNotepadOpen] = useState(false);
   const [notepadNotice, setNotepadNotice] = useState('');
+  const [notepadUsage, setNotepadUsage] = useState(null);
   const [savedAt, setSavedAt] = useState(null);
   const [savingNow, setSavingNow] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -142,6 +149,7 @@ export default function StudyRoomPage() {
   const [joinPopoverOpen, setJoinPopoverOpen] = useState(false);
   const [roomMenuOpen, setRoomMenuOpen] = useState(false);
   const [videoAutoCollapsed, setVideoAutoCollapsed] = useState(false);
+  const [notepadAutoCollapsed, setNotepadAutoCollapsed] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
   const [chatMessages, setChatMessages] = useState([]);
   const [unreadChatCount, setUnreadChatCount] = useState(0);
@@ -154,10 +162,12 @@ export default function StudyRoomPage() {
   const activeRoomCodeRef = useRef(urlRoomCode);
   const latestCodeRef = useRef('');
   const flushLocalUpdatesRef = useRef(null);
+  const flushNotepadUpdatesRef = useRef(null);
   const isChatVisibleRef = useRef(false);
   const endCallLocalRef = useRef(null);
   const roomMenuRef = useRef(null);
   const prevVideoShowingRef = useRef(false);
+  const prevNotepadOpenRef = useRef(false);
 
   // Local Web Worker runner state (never modifies solo attempts!)
   const [language, setLanguage] = useState('javascript');
@@ -216,11 +226,26 @@ export default function StudyRoomPage() {
     }
   }, [isVideoShowing, questionCollapsed]);
 
-  const effectiveQuestionCollapsed = questionCollapsed || videoAutoCollapsed;
+  // Auto-collapse question pane whenever Shared Notepad opens; restore layout when it closes.
+  useEffect(() => {
+    const wasOpen = prevNotepadOpenRef.current;
+    prevNotepadOpenRef.current = notepadOpen;
+    if (!wasOpen && notepadOpen) {
+      if (!questionCollapsed) {
+        setNotepadAutoCollapsed(true);
+      }
+    } else if (wasOpen && !notepadOpen) {
+      setNotepadAutoCollapsed(false);
+    }
+  }, [notepadOpen, questionCollapsed]);
+
+  const effectiveQuestionCollapsed =
+    questionCollapsed || videoAutoCollapsed || notepadAutoCollapsed;
 
   function handleToggleOrRestoreQuestion() {
-    if (videoAutoCollapsed) {
+    if (videoAutoCollapsed || notepadAutoCollapsed) {
       setVideoAutoCollapsed(false);
+      setNotepadAutoCollapsed(false);
       return;
     }
     toggleQuestionCollapsed();
@@ -314,8 +339,9 @@ export default function StudyRoomPage() {
         activeRoomCodeRef.current = data.room.roomCode;
 
         const ydoc = new Y.Doc();
+        const notepadYdoc = new Y.Doc();
         const awareness = new Awareness(ydoc);
-        setCollabSession({ ydoc, awareness });
+        setCollabSession({ ydoc, notepadYdoc, awareness });
       } catch (err) {
         if (!cancelled) {
           setRoomError(err.message || 'Could not load study room.');
@@ -379,12 +405,13 @@ export default function StudyRoomPage() {
           : Y.mergeUpdates(pendingLocalUpdates);
       pendingLocalUpdates = [];
 
-      socket.emit('yjs:update', {
-        roomCode: activeRoomCodeRef.current,
-        update: merged,
-      });
+      emitYjsChunked(socket, 'yjs', activeRoomCodeRef.current, merged);
     };
     flushLocalUpdatesRef.current = flushPendingLocalUpdates;
+
+    const codeChunkReceiver = createChunkReceiver((fullBytes) => {
+      Y.applyUpdate(ydoc, fullBytes, 'remote');
+    });
 
     socket.on('connect', sendJoinWithStateVector);
 
@@ -420,10 +447,7 @@ export default function StudyRoomPage() {
         );
         // An empty Yjs update is 2 bytes ([0, 0]); only emit when real edits exist
         if (clientDiff.byteLength > 2) {
-          socket.emit('yjs:update', {
-            roomCode: activeRoomCodeRef.current,
-            update: clientDiff,
-          });
+          emitYjsChunked(socket, 'yjs', activeRoomCodeRef.current, clientDiff);
         }
       }
       skipOversizedPushOnce = false;
@@ -468,6 +492,9 @@ export default function StudyRoomPage() {
       }
       if (payload.notepadOpen) {
         setNotepadOpen(true);
+      }
+      if (payload.notepadUsage) {
+        setNotepadUsage(payload.notepadUsage);
       }
       if (payload.lastRunStatus && payload.lastRunStatus.userId !== user._id) {
         setPartnerRunStatus(payload.lastRunStatus);
@@ -515,6 +542,8 @@ export default function StudyRoomPage() {
       if (!update) return;
       Y.applyUpdate(ydoc, new Uint8Array(update), 'remote');
     });
+
+    socket.on('yjs:chunk', codeChunkReceiver.handleChunk);
 
     socket.on('awareness:update', ({ update }) => {
       if (!update) return;
@@ -668,6 +697,7 @@ export default function StudyRoomPage() {
       if (resyncTimer) clearTimeout(resyncTimer);
       flushPendingLocalUpdates();
       flushLocalUpdatesRef.current = null;
+      codeChunkReceiver.clear();
       roomSyncedRef.current = false;
       ydoc.off('update', handleLocalDocUpdate);
       awareness.off('update', handleAwarenessUpdate);
@@ -751,6 +781,7 @@ export default function StudyRoomPage() {
   function handleSaveNow() {
     if (!socketRef.current?.connected || savingNow) return;
     flushLocalUpdatesRef.current?.();
+    flushNotepadUpdatesRef.current?.();
     setSavingNow(true);
     socketRef.current.emit(
       'room:save-now',
@@ -2126,7 +2157,9 @@ export default function StudyRoomPage() {
       <div
         className={`resizable-workspace ${
           effectiveQuestionCollapsed ? 'question-collapsed' : ''
-        } ${chatOpen ? 'has-chat-open' : ''}`}
+        } ${chatOpen ? 'has-chat-open' : ''} ${
+          notepadOpen ? 'has-notepad-open' : ''
+        }`}
         ref={workspaceRef}
       >
         {/* Left Pane: Scoped Read-Only Problem Statement */}
@@ -2298,16 +2331,6 @@ export default function StudyRoomPage() {
             </div>
           </div>
 
-          {notepadOpen && (
-            <SharedNotepad
-              ydoc={collabSession.ydoc}
-              savedAt={savedAt}
-              saving={savingNow}
-              onSaveNow={handleSaveNow}
-              onClose={handleToggleNotepad}
-            />
-          )}
-
           {(language === 'cpp' || language === 'java' || language === 'python') &&
             compilerStatus &&
             compilerStatus.phase !== 'ready' && (
@@ -2406,6 +2429,32 @@ export default function StudyRoomPage() {
             )}
           </div>
         </section>
+
+        {/* Wider, resizable, lazy-loaded Shared Notepad (Write + Draw tabs) */}
+        {notepadOpen && (
+          <Suspense
+            fallback={
+              <aside className="shared-notepad-drawer notepad-suspense">
+                <div className="notepad-loading">Loading Shared Notepad...</div>
+              </aside>
+            }
+          >
+            <SharedNotepad
+              notepadYdoc={collabSession.notepadYdoc}
+              awareness={collabSession.awareness}
+              socket={liveSocket}
+              roomCode={activeRoomCodeRef.current}
+              userName={user.name}
+              userColor={room.role === 'host' ? '#ff6b6b' : '#4fc1ff'}
+              initialUsage={notepadUsage}
+              savedAt={savedAt}
+              saving={savingNow}
+              onSaveNow={handleSaveNow}
+              onClose={handleToggleNotepad}
+              onFlushRef={flushNotepadUpdatesRef}
+            />
+          </Suspense>
+        )}
 
         {/* Right Chat Drawer (desktop when toggled; mobile when Chat tab is selected) */}
         {(chatOpen || mobilePane === 'chat') && (
